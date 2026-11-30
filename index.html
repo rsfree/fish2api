@@ -335,9 +335,9 @@ tr.click{cursor:pointer}
       <select id="mAccount"></select>
       <div class="row" style="margin-top:12px">
         <div style="flex:2"><label>模型</label><select id="mModel"></select></div>
-        <div style="flex:1"><label>数量</label><input id="mCount" type="number" min="1" max="4" value="1"></div>
+        <div style="flex:1"><label>数量</label><input id="mCount" type="number" min="1" max="8" value="1"></div>
       </div>
-      <label>参数(按所选模型的合法档位,与上游计价精确匹配)</label>
+      <label>参数(按所选模型的合法档位;键名/像素尺寸由服务端换算)</label>
       <div class="row" id="mParams"></div>
       <label>等待模式</label>
       <select id="mWait"><option value="240">同步等结果(最多 4 分钟,推荐)</option><option value="0">异步(只拿任务号)</option></select>
@@ -1226,16 +1226,19 @@ function mediaInit(){
   }).catch(function(){});
   // 参数档位表(内嵌,一次加载)与账号余额
   if(!Object.keys(mSchema).length){
-    apiJSON('/api/web/media/schema').then(function(d){ mSchema=d||{}; mediaRenderParams(); mediaPricePreview(); }).catch(function(){});
+    apiJSON('/api/web/media/schema').then(function(d){ mSchema=d||{}; mediaFillModels(); mediaRenderParams(); mediaPricePreview(); }).catch(function(){});
   } else { mediaRenderParams(); mediaPricePreview(); }
   mediaShowBalance();
 }
 function mediaFillModels(){
   var sel=$('mModel'), cur=sel.value;
-  sel.innerHTML=mModels.map(function(m){
+  // 只列有档位表的模型:没有 family/档位表就折不出上游计价参数,选了也只会报错
+  var list=mModels.filter(function(m){return !!mSchema[m.id]});
+  sel.innerHTML=list.length?list.map(function(m){
     return '<option value="'+esc(m.id)+'">'+esc(m.id)+' ('+m.modes.join('/')+')</option>'
-  }).join('');
-  if(cur&&mModels.some(function(m){return m.id===cur})) sel.value=cur;
+  }).join(''):'<option value="">⚠ 没有已适配参数的模型</option>';
+  if(cur&&list.some(function(m){return m.id===cur})) sel.value=cur;
+  sel.onchange=function(){mediaRenderParams();mediaPricePreview()};
   mediaRenderParams(); mediaPricePreview();
 }
 // 按当前模型渲染参数下拉(选项来自内嵌档位表,默认值选中)
@@ -1243,7 +1246,7 @@ function mediaRenderParams(){
   var box=$('mParams'); box.innerHTML='';
   var def=mSchema[$('mModel').value];
   if(!def){ box.innerHTML='<div class="hint">该模型没有档位表,请换一个模型</div>'; return }
-  var labels={aspect_ratio:'宽高比',resolution:'分辨率',image_size:'图像尺寸',quality:'质量',duration:'时长'};
+  var labels={aspect_ratio:'宽高比',resolution:'分辨率',image_size:'图像尺寸',quality:'质量',reasoning:'推理强度',duration:'时长'};
   Object.keys(def.params).forEach(function(k){
     var opts=def.params[k]||[];
     var d=document.createElement('div');
@@ -1258,10 +1261,8 @@ function mediaRenderParams(){
     d.appendChild(sel); box.appendChild(d);
   });
 }
-// gpt-image 系:image_size 由 resolution+aspect_ratio 查像素表得出(隐藏参数)
-function mediaIsPixelModel(){ var def=mSchema[$('mModel').value]; return !!(def&&def.pixel_map) }
-function mediaOnParamChange(){ /* 像素模型的 image_size 每次收集时现算,无需额外动作 */ }
-// 收集当前参数(数字/字符串都按上游要的形状)
+function mediaOnParamChange(){ /* 参数都是档位,提交时由服务端换算成上游键名 */ }
+// 收集当前档位(aspect_ratio / resolution / quality / reasoning / duration)
 function mediaCollectParams(){
   var def=mSchema[$('mModel').value]||{};
   var out={};
@@ -1269,15 +1270,6 @@ function mediaCollectParams(){
     var el=document.getElementById('mp_'+k); if(!el) return;
     out[k]=el.value;
   });
-  if(def.pixel_map){ // gpt-image 系:宽高比+分辨率 → 像素串 image_size(上游不收 aspect_ratio)
-    var res=out.resolution||'1K', ratio=out.aspect_ratio||'16:9';
-    var map=def.pixel_map[res]||{};
-    if(!map[ratio]){ var ks=Object.keys(map); ratio=ks[0]; }
-    out.image_size=map[ratio];
-    delete out.aspect_ratio; delete out.resolution;
-    if(!out.quality) out.quality='medium';
-  }
-  if(def.mode!=='video'&&!def.pixel_map&&!Object.keys(out).some(function(k){return k==='resolution'||k==='image_size'})) out.image_size='1K';
   return out;
 }
 // 计价预览(不扣费)+ 账号余额显示
@@ -1289,9 +1281,6 @@ function mediaPricePreview(){
     if(!acc||!model){ $('mPrice').textContent=''; return }
     var def=mSchema[model]||{};
     var body={model:model,variant:def.variant||'t2i',mode:def.mode||'image',count:parseInt($('mCount').value,10)||1,params:mediaCollectParams()};
-    if(body.mode==='video'&&Object.keys(body.params).some(function(k){return k==='duration'})){
-      body.durationSec=parseInt(body.params.duration,10)||undefined;
-    }
     apiJSON('/api/web/media/price',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
       .then(function(d){ $('mPrice').textContent='预估消耗 '+d.credits+' credits'+(d.perItemCredits&&d.count>1?'('+d.perItemCredits+'/张)':''); })
       .catch(function(e){ $('mPrice').textContent='计价: '+e.message.slice(0,80) });

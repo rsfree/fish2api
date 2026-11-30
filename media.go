@@ -10,10 +10,13 @@
 //	GET  /task/group/{group_id}     轮询:status / results[i].status(done) /
 //	                                results[i].mediaItem.url(R2 地址,带 token 才能下载)
 //
-// params 是 snake_case 且必须与计价档位精确匹配,常用:
+// 对外 params 用面板档位(aspect_ratio / resolution / image_size 档位 / quality /
+// reasoning / duration);上游各模型族的真实键名与像素串由 media_params.go 折算,例如:
 //
-//	文生图 t2i:{"aspect_ratio":"1:1","image_size":"1K"}(nano-banana)
-//	文生视频 t2v:{"aspect_ratio":"16:9","resolution":"720P","duration":5}
+//	nano-banana:{"aspect_ratio":"16:9","image_size":"1K"}
+//	gpt-image-2:{"quality":"medium","image_size":"1088x608"}
+//	minimax-h3-image:{"image_size":{"width":1376,"height":768},"output_format":"jpeg"}
+//	文生视频 t2v:{"aspect_ratio":"16:9","resolution":"720p","duration":5}
 //	图生视频 i2v:额外要求 startFrame(参考图),暂时只支持 t2i/t2v 纯文本输入。
 //
 // 资格(实测):图像各套餐可用(free 每天 3 张);视频要 plus 套餐(videoAllowed)。
@@ -72,12 +75,11 @@ func mediaEntitlements(ctx context.Context, cred *WebCred) (int, []byte, error) 
 
 // mediaPriceBody 计价/下单共用的字段(上游两者请求体同形)。
 type mediaPriceBody struct {
-	ModelID     string         `json:"modelId"`
-	VariantKey  string         `json:"variantKey"`
-	Mode        string         `json:"mode"` // image | video
-	Count       int            `json:"count"`
-	Params      map[string]any `json:"params"`
-	DurationSec int            `json:"durationSec,omitempty"`
+	ModelID    string         `json:"modelId"`
+	VariantKey string         `json:"variantKey"`
+	Mode       string         `json:"mode"` // image | video
+	Count      int            `json:"count"`
+	Params     map[string]any `json:"params"`
 }
 
 // mediaPrice 计价:credits 与 pricingVersion 是下单必带(expectedCredits/pricingVersion)。
@@ -102,37 +104,53 @@ func mediaPrice(ctx context.Context, cred *WebCred, body mediaPriceBody) (int, [
 // wait>0 时轮询到完成,把媒体 URL 直接放响应里;否则拿 group_id 自己查。
 func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Model   string         `json:"model"`
-		Variant string         `json:"variant"`
-		Mode    string         `json:"mode"`
-		Count   int            `json:"count"`
-		Params  map[string]any `json:"params"`
-		Prompt  string         `json:"prompt"`
-		Wait    int            `json:"wait"`
+		Model       string         `json:"model"`
+		Variant     string         `json:"variant"`
+		Mode        string         `json:"mode"`
+		Count       int            `json:"count"`
+		Params      map[string]any `json:"params"`
+		Prompt      string         `json:"prompt"`
+		Wait        int            `json:"wait"`
+		DurationSec int            `json:"durationSec"` // 兼容旧调用方:params 里没写 duration 时用它
 	}
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
-	if in.Model == "" || in.Variant == "" || in.Prompt == "" {
-		fail(w, 400, "model / variant / prompt 必填(variant 如 t2i、t2v;可用模型见 /api/web/media/models)")
+	if in.Model == "" || in.Prompt == "" {
+		fail(w, 400, "model / prompt 必填(可用模型见 /api/web/media/models,档位见 /api/web/media/schema)")
 		return
 	}
+	def, ok := mediaSchema[in.Model]
+	if !ok {
+		fail(w, 400, "模型 "+in.Model+" 没有参数档位表;可用模型见 /api/web/media/schema")
+		return
+	}
+	if in.Variant == "" {
+		in.Variant = def.Variant
+	}
 	if in.Mode == "" {
-		in.Mode = "image"
-		if in.Variant == "t2v" || in.Variant == "i2v" {
-			in.Mode = "video"
-		}
+		in.Mode = def.Mode
 	}
 	if in.Count < 1 {
 		in.Count = 1
+	}
+	if def.MaxCount > 0 && in.Count > def.MaxCount {
+		fail(w, 400, fmt.Sprintf("模型 %s 单次最多 %d 张", in.Model, def.MaxCount))
+		return
+	}
+	// 面板档位 → 上游 params:各模型族的键名/像素串不一样,统一在这里折算
+	params, err := buildMediaParams(in.Model, in.Variant, in.Mode, in.Params, in.DurationSec)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
 	}
 	// 选号:生图要额外跳过「今天 N 张已用完」的号(非会员免费档 3 张/天)。
 	// 显式 X-Account 时按用户指定,不自动换号。
 	explicit := r.Header.Get("X-Account") != "" || r.URL.Query().Get("account") != ""
 	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
 	defer cancel()
-	priceBody := mediaPriceBody{ModelID: in.Model, VariantKey: in.Variant, Mode: in.Mode, Count: in.Count, Params: in.Params}
+	priceBody := mediaPriceBody{ModelID: in.Model, VariantKey: in.Variant, Mode: in.Mode, Count: in.Count, Params: params}
 
 	var groupID string
 	var cred *WebCred
@@ -185,7 +203,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			"variantKey":      in.Variant,
 			"mode":            in.Mode,
 			"count":           in.Count,
-			"params":          in.Params,
+			"params":          params,
 			"prompt":          in.Prompt,
 			"clientRequestId": uuid.NewString(),
 			"expectedCredits": price.Credits,
@@ -828,6 +846,10 @@ func imageModels(r *http.Request) []string {
 	}
 	ids := []string{}
 	for _, m := range list {
+		// 只列有档位表的模型:没有 family/参数表就折不出上游计价参数,列出来反而会 400
+		if _, ok := mediaSchema[m.ID]; !ok {
+			continue
+		}
 		if m.Available && slices.Contains(m.Modes, "image") && !strings.Contains(m.ID, "/") {
 			ids = append(ids, "fish-"+m.ID)
 		}
@@ -847,21 +869,42 @@ func handleWebMediaSchema(w http.ResponseWriter, r *http.Request) {
 // 请求体与 /api/web/media 相同(model/variant/mode/count/params),返回 credits 与 pricingVersion。
 func handleWebMediaPrice(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Model   string         `json:"model"`
-		Variant string         `json:"variant"`
-		Mode    string         `json:"mode"`
-		Count   int            `json:"count"`
-		Params  map[string]any `json:"params"`
-		Wait    int            `json:"wait"`
+		Model       string         `json:"model"`
+		Variant     string         `json:"variant"`
+		Mode        string         `json:"mode"`
+		Count       int            `json:"count"`
+		Params      map[string]any `json:"params"`
+		DurationSec int            `json:"durationSec"`
+		Wait        int            `json:"wait"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
+	def, ok := mediaSchema[in.Model]
+	if !ok {
+		fail(w, 400, "模型 "+in.Model+" 没有参数档位表;可用模型见 /api/web/media/schema")
+		return
+	}
+	if in.Variant == "" {
+		in.Variant = def.Variant
+	}
+	if in.Mode == "" {
+		in.Mode = def.Mode
+	}
 	if in.Count < 1 {
 		in.Count = 1
 	}
-	body := mediaPriceBody{ModelID: in.Model, VariantKey: in.Variant, Mode: in.Mode, Count: in.Count, Params: in.Params}
+	if def.MaxCount > 0 && in.Count > def.MaxCount {
+		fail(w, 400, fmt.Sprintf("模型 %s 单次最多 %d 张", in.Model, def.MaxCount))
+		return
+	}
+	params, err := buildMediaParams(in.Model, in.Variant, in.Mode, in.Params, in.DurationSec)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	body := mediaPriceBody{ModelID: in.Model, VariantKey: in.Variant, Mode: in.Mode, Count: in.Count, Params: params}
 	cred, err := resolveWebCred(r)
 	if err != nil {
 		failCredErr(w, err)

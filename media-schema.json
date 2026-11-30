@@ -1,11 +1,14 @@
 {
- "nano-banana-2-1": {
+ "gemini-3-pro-image": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "resolution": "2K"
+  },
+  "family": "nano-banana",
+  "max_count": 8,
   "mode": "image",
-  "variant": "t2i",
   "params": {
    "aspect_ratio": [
-    "8:1",
-    "4:1",
     "21:9",
     "16:9",
     "3:2",
@@ -16,8 +19,6 @@
     "3:4",
     "2:3",
     "9:16",
-    "1:4",
-    "1:8",
     "auto"
    ],
    "resolution": [
@@ -26,193 +27,81 @@
     "4K"
    ]
   },
+  "variant": "t2i"
+ },
+ "gemini-omni-flash": {
   "defaults": {
    "aspect_ratio": "16:9",
-   "resolution": "1K"
-  }
- },
- "nano-banana-2-lite": {
-  "mode": "image",
-  "variant": "t2i",
+   "duration": "8s"
+  },
+  "family": "gemini-omni",
+  "max_count": 8,
+  "mode": "video",
   "params": {
    "aspect_ratio": [
     "16:9",
-    "3:2",
-    "1:1",
-    "2:3",
     "9:16"
    ],
-   "resolution": [
-    "1K"
+   "duration": [
+    "3s",
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s"
    ]
   },
-  "defaults": {}
+  "variant": "t2v"
  },
- "gpt-image-2.5-flare": {
-  "mode": "image",
-  "variant": "t2i",
-  "params": {
-   "aspect_ratio": [
-    "3:1",
-    "21:9",
-    "2:1",
-    "16:9",
-    "3:2",
-    "4:3",
-    "5:4",
-    "1:1",
-    "4:5",
-    "3:4",
-    "2:3",
-    "9:16",
-    "1:2",
-    "1:3",
-    "auto"
-   ],
-   "resolution": [
-    "1K",
-    "2K",
-    "4K"
-   ],
-   "quality": [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max"
-   ]
-  },
+ "gemini-omni-flash-1.2": {
   "defaults": {
    "aspect_ratio": "16:9",
-   "resolution": "1K",
-   "quality": "medium"
+   "duration": "8s",
+   "resolution": "720p"
   },
-  "pixel_map": {
-   "1K": {
-    "3:1": "1440x480",
-    "21:9": "1344x576",
-    "2:1": "1152x576",
-    "16:9": "1088x608",
-    "3:2": "1152x768",
-    "4:3": "1024x768",
-    "5:4": "960x768",
-    "1:1": "1024x1024",
-    "4:5": "768x960",
-    "3:4": "768x1024",
-    "2:3": "768x1152",
-    "9:16": "608x1088",
-    "1:2": "576x1152",
-    "1:3": "480x1440"
-   },
-   "2K": {
-    "3:1": "2016x672",
-    "21:9": "2016x864",
-    "2:1": "2048x1024",
-    "16:9": "2048x1152",
-    "3:2": "2016x1344",
-    "4:3": "2048x1536",
-    "5:4": "2000x1600",
-    "1:1": "2048x2048",
-    "4:5": "1600x2000",
-    "3:4": "1536x2048",
-    "2:3": "1344x2016",
-    "9:16": "1152x2048",
-    "1:2": "1024x2048",
-    "1:3": "672x2016"
-   },
-   "4K": {
-    "16:9": "4096x2304",
-    "4:3": "4096x3072",
-    "1:1": "4096x4096",
-    "3:4": "3072x4096",
-    "9:16": "2304x4096"
-   }
-  }
- },
- "gpt-image-2.5-sunburst": {
-  "mode": "image",
-  "variant": "t2i",
+  "family": "gemini-omni-1-2",
+  "max_count": 8,
+  "mode": "video",
   "params": {
    "aspect_ratio": [
-    "3:1",
-    "21:9",
-    "2:1",
     "16:9",
-    "3:2",
-    "4:3",
-    "5:4",
-    "1:1",
-    "4:5",
-    "3:4",
-    "2:3",
-    "9:16",
-    "1:2",
-    "1:3",
-    "auto"
+    "9:16"
+   ],
+   "duration": [
+    "3s",
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
    ],
    "resolution": [
-    "1K",
-    "2K",
-    "4K"
-   ],
-   "quality": [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max"
+    "360p",
+    "720p",
+    "1080p",
+    "4k"
    ]
   },
-  "defaults": {
-   "aspect_ratio": "16:9",
-   "resolution": "1K",
-   "quality": "medium"
-  },
-  "pixel_map": {
-   "1K": {
-    "3:1": "1440x480",
-    "21:9": "1344x576",
-    "2:1": "1152x576",
-    "16:9": "1088x608",
-    "3:2": "1152x768",
-    "4:3": "1024x768",
-    "5:4": "960x768",
-    "1:1": "1024x1024",
-    "4:5": "768x960",
-    "3:4": "768x1024",
-    "2:3": "768x1152",
-    "9:16": "608x1088",
-    "1:2": "576x1152",
-    "1:3": "480x1440"
-   },
-   "2K": {
-    "3:1": "2016x672",
-    "21:9": "2016x864",
-    "2:1": "2048x1024",
-    "16:9": "2048x1152",
-    "3:2": "2016x1344",
-    "4:3": "2048x1536",
-    "5:4": "2000x1600",
-    "1:1": "2048x2048",
-    "4:5": "1600x2000",
-    "3:4": "1536x2048",
-    "2:3": "1344x2016",
-    "9:16": "1152x2048",
-    "1:2": "1024x2048",
-    "1:3": "672x2016"
-   },
-   "4K": {
-    "16:9": "4096x2304",
-    "4:3": "4096x3072",
-    "1:1": "4096x4096",
-    "3:4": "3072x4096",
-    "9:16": "2304x4096"
-   }
-  }
+  "variant": "t2v"
  },
  "gpt-image-2": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "quality": "medium",
+   "resolution": "1K"
+  },
+  "family": "gpt-image",
+  "max_count": 8,
   "mode": "image",
-  "variant": "t2i",
   "params": {
    "aspect_ratio": [
     "3:1",
@@ -228,70 +117,608 @@
     "2:3",
     "9:16",
     "1:2",
-    "1:3",
-    "auto"
-   ],
-   "resolution": [
-    "1K",
-    "2K",
-    "4K"
+    "1:3"
    ],
    "quality": [
     "low",
     "medium",
     "high"
+   ],
+   "resolution": [
+    "1K",
+    "2K",
+    "4K"
    ]
   },
+  "variant": "t2i"
+ },
+ "gpt-image-2.5-flare": {
   "defaults": {
    "aspect_ratio": "16:9",
-   "resolution": "1K",
-   "quality": "medium"
+   "quality": "medium",
+   "resolution": "1K"
   },
-  "pixel_map": {
-   "1K": {
-    "3:1": "1440x480",
-    "21:9": "1344x576",
-    "2:1": "1152x576",
-    "16:9": "1088x608",
-    "3:2": "1152x768",
-    "4:3": "1024x768",
-    "5:4": "960x768",
-    "1:1": "1024x1024",
-    "4:5": "768x960",
-    "3:4": "768x1024",
-    "2:3": "768x1152",
-    "9:16": "608x1088",
-    "1:2": "576x1152",
-    "1:3": "480x1440"
-   },
-   "2K": {
-    "3:1": "2016x672",
-    "21:9": "2016x864",
-    "2:1": "2048x1024",
-    "16:9": "2048x1152",
-    "3:2": "2016x1344",
-    "4:3": "2048x1536",
-    "5:4": "2000x1600",
-    "1:1": "2048x2048",
-    "4:5": "1600x2000",
-    "3:4": "1536x2048",
-    "2:3": "1344x2016",
-    "9:16": "1152x2048",
-    "1:2": "1024x2048",
-    "1:3": "672x2016"
-   },
-   "4K": {
-    "16:9": "4096x2304",
-    "4:3": "4096x3072",
-    "1:1": "4096x4096",
-    "3:4": "3072x4096",
-    "9:16": "2304x4096"
-   }
-  }
+  "family": "gpt-image",
+  "max_count": 8,
+  "mode": "image",
+  "params": {
+   "aspect_ratio": [
+    "3:1",
+    "21:9",
+    "2:1",
+    "16:9",
+    "3:2",
+    "4:3",
+    "5:4",
+    "1:1",
+    "4:5",
+    "3:4",
+    "2:3",
+    "9:16",
+    "1:2",
+    "1:3"
+   ],
+   "quality": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "resolution": [
+    "1K",
+    "2K",
+    "4K"
+   ]
+  },
+  "variant": "t2i"
+ },
+ "gpt-image-2.5-sunburst": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "quality": "medium",
+   "resolution": "1K"
+  },
+  "family": "gpt-image",
+  "max_count": 8,
+  "mode": "image",
+  "params": {
+   "aspect_ratio": [
+    "3:1",
+    "21:9",
+    "2:1",
+    "16:9",
+    "3:2",
+    "4:3",
+    "5:4",
+    "1:1",
+    "4:5",
+    "3:4",
+    "2:3",
+    "9:16",
+    "1:2",
+    "1:3"
+   ],
+   "quality": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "resolution": [
+    "1K",
+    "2K",
+    "4K"
+   ]
+  },
+  "variant": "t2i"
+ },
+ "gpt-image-2.6-flare": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "quality": "medium",
+   "reasoning": "high",
+   "resolution": "1K"
+  },
+  "family": "gpt-image-reasoning",
+  "max_count": 8,
+  "mode": "image",
+  "params": {
+   "aspect_ratio": [
+    "3:1",
+    "21:9",
+    "2:1",
+    "16:9",
+    "3:2",
+    "4:3",
+    "5:4",
+    "1:1",
+    "4:5",
+    "3:4",
+    "2:3",
+    "9:16",
+    "1:2",
+    "1:3"
+   ],
+   "quality": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "reasoning": [
+    "low",
+    "medium",
+    "high"
+   ],
+   "resolution": [
+    "1K",
+    "2K",
+    "4K"
+   ]
+  },
+  "variant": "t2i"
+ },
+ "gpt-image-2.6-sunburst": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "quality": "medium",
+   "reasoning": "high",
+   "resolution": "1K"
+  },
+  "family": "gpt-image-reasoning",
+  "max_count": 8,
+  "mode": "image",
+  "params": {
+   "aspect_ratio": [
+    "3:1",
+    "21:9",
+    "2:1",
+    "16:9",
+    "3:2",
+    "4:3",
+    "5:4",
+    "1:1",
+    "4:5",
+    "3:4",
+    "2:3",
+    "9:16",
+    "1:2",
+    "1:3"
+   ],
+   "quality": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "reasoning": [
+    "low",
+    "medium",
+    "high"
+   ],
+   "resolution": [
+    "1K",
+    "2K",
+    "4K"
+   ]
+  },
+  "variant": "t2i"
+ },
+ "hailuo-2-3": {
+  "defaults": {
+   "duration": "6s",
+   "resolution": "768P"
+  },
+  "family": "hailuo",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "duration": [
+    "6s",
+    "10s"
+   ],
+   "resolution": [
+    "768P",
+    "1080P"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "heygen-video-1": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "480p"
+  },
+  "family": "generic-video",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16",
+    "1:1",
+    "4:3",
+    "3:4",
+    "21:9",
+    "adaptive"
+   ],
+   "duration": [
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
+   ],
+   "resolution": [
+    "480p",
+    "768p",
+    "1080p",
+    "2k"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "kling-2-6-pro": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s"
+  },
+  "family": "kling-2-6",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16",
+    "1:1"
+   ],
+   "duration": [
+    "5s",
+    "10s"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "kling-3-pro": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s"
+  },
+  "family": "kling-3",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16",
+    "1:1"
+   ],
+   "duration": [
+    "5s",
+    "10s"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "kling-4-0": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "720p"
+  },
+  "family": "kling-4",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16",
+    "1:1",
+    "21:9"
+   ],
+   "duration": [
+    "3s",
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s",
+    "16s",
+    "17s",
+    "18s",
+    "19s",
+    "20s",
+    "21s",
+    "22s",
+    "23s",
+    "24s",
+    "25s",
+    "26s",
+    "27s",
+    "28s",
+    "29s",
+    "30s"
+   ],
+   "resolution": [
+    "720p",
+    "1080p",
+    "2k",
+    "4k"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "kling-o3-pro": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s"
+  },
+  "family": "kling-o3",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16",
+    "1:1"
+   ],
+   "duration": [
+    "3s",
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "minimax-h3": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "768P"
+  },
+  "family": "minimax-h3",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "21:9",
+    "16:9",
+    "4:3",
+    "1:1",
+    "3:4",
+    "9:16"
+   ],
+   "duration": [
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
+   ],
+   "resolution": [
+    "768P",
+    "2K"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "minimax-h3-image": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "resolution": "2K"
+  },
+  "family": "minimax-image",
+  "max_count": 8,
+  "mode": "image",
+  "params": {
+   "aspect_ratio": [
+    "21:9",
+    "16:9",
+    "3:2",
+    "4:3",
+    "5:4",
+    "1:1",
+    "4:5",
+    "3:4",
+    "2:3",
+    "9:16"
+   ],
+   "resolution": [
+    "1K",
+    "2K",
+    "4K"
+   ]
+  },
+  "variant": "t2i"
+ },
+ "minimax-h3-image-highspeed": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "resolution": "2K"
+  },
+  "family": "minimax-image",
+  "max_count": 8,
+  "mode": "image",
+  "params": {
+   "aspect_ratio": [
+    "21:9",
+    "16:9",
+    "3:2",
+    "4:3",
+    "5:4",
+    "1:1",
+    "4:5",
+    "3:4",
+    "2:3",
+    "9:16"
+   ],
+   "resolution": [
+    "1K",
+    "2K",
+    "4K"
+   ]
+  },
+  "variant": "t2i"
+ },
+ "minimax-h3-max": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "768P"
+  },
+  "family": "minimax-h3-balanced",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "21:9",
+    "16:9",
+    "4:3",
+    "1:1",
+    "3:4",
+    "9:16"
+   ],
+   "duration": [
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
+   ],
+   "resolution": [
+    "480P",
+    "768P",
+    "1080P"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "minimax-h3-max-turbo": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "768P"
+  },
+  "family": "minimax-h3-balanced",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "21:9",
+    "16:9",
+    "4:3",
+    "1:1",
+    "3:4",
+    "9:16"
+   ],
+   "duration": [
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
+   ],
+   "resolution": [
+    "480P",
+    "768P",
+    "1080P"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "minimax-sol-h3": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "720P"
+  },
+  "family": "minimax-sol",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "4:3",
+    "1:1",
+    "3:4",
+    "9:16"
+   ],
+   "duration": [
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
+   ],
+   "resolution": [
+    "480P",
+    "720P",
+    "1080P"
+   ]
+  },
+  "variant": "t2v"
  },
  "nano-banana": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "resolution": "1K"
+  },
+  "family": "nano-banana",
+  "max_count": 8,
   "mode": "image",
-  "variant": "t2i",
   "params": {
    "aspect_ratio": [
     "8:1",
@@ -317,16 +744,20 @@
     "4K"
    ]
   },
+  "variant": "t2i"
+ },
+ "nano-banana-2-1": {
   "defaults": {
    "aspect_ratio": "16:9",
    "resolution": "1K"
-  }
- },
- "gemini-3-pro-image": {
+  },
+  "family": "nano-banana-jpeg",
+  "max_count": 8,
   "mode": "image",
-  "variant": "t2i",
   "params": {
    "aspect_ratio": [
+    "8:1",
+    "4:1",
     "21:9",
     "16:9",
     "3:2",
@@ -337,6 +768,8 @@
     "3:4",
     "2:3",
     "9:16",
+    "1:4",
+    "1:8",
     "auto"
    ],
    "resolution": [
@@ -345,73 +778,39 @@
     "4K"
    ]
   },
+  "variant": "t2i"
+ },
+ "nano-banana-2-lite": {
   "defaults": {
    "aspect_ratio": "16:9",
-   "resolution": "2K"
-  }
- },
- "seedream-5-0": {
-  "mode": "image",
-  "variant": "t2i",
-  "params": {
-   "aspect_ratio": [
-    "16:9",
-    "4:3",
-    "1:1",
-    "3:4",
-    "9:16",
-    "auto"
-   ],
-   "resolution": [
-    "2K",
-    "3K"
-   ]
+   "resolution": "1K"
   },
-  "defaults": {}
- },
- "seedream-4-5": {
+  "family": "nano-banana",
+  "max_count": 8,
   "mode": "image",
-  "variant": "t2i",
   "params": {
    "aspect_ratio": [
     "16:9",
-    "4:3",
+    "3:2",
     "1:1",
-    "3:4",
-    "9:16",
-    "auto"
-   ],
-   "resolution": [
-    "2K",
-    "4K"
-   ]
-  },
-  "defaults": {}
- },
- "minimax-h3": {
-  "mode": "video",
-  "variant": "t2v",
-  "params": {
-   "aspect_ratio": [
-    "21:9",
-    "16:9",
-    "4:3",
-    "1:1",
-    "3:4",
+    "2:3",
     "9:16"
    ],
    "resolution": [
-    "768P",
-    "2K"
+    "1K"
    ]
   },
-  "defaults": {
-   "aspect_ratio": "16:9"
-  }
+  "variant": "t2i"
  },
- "seedance-2.5": {
+ "seedance-1-5-pro": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "720p"
+  },
+  "family": "seedance-1-5",
+  "max_count": 8,
   "mode": "video",
-  "variant": "t2v",
   "params": {
    "aspect_ratio": [
     "16:9",
@@ -421,6 +820,57 @@
     "1:1",
     "21:9",
     "adaptive"
+   ],
+   "duration": [
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s"
+   ],
+   "resolution": [
+    "480p",
+    "720p"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "seedance-2.0": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "720p"
+  },
+  "family": "generic-video",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16",
+    "4:3",
+    "3:4",
+    "1:1",
+    "21:9",
+    "adaptive"
+   ],
+   "duration": [
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
    ],
    "resolution": [
     "480p",
@@ -428,112 +878,17 @@
     "1080p"
    ]
   },
-  "defaults": {}
- },
- "kling-o3-pro": {
-  "mode": "video",
-  "variant": "t2v",
-  "params": {
-   "aspect_ratio": [
-    "16:9",
-    "9:16",
-    "1:1"
-   ]
-  },
-  "defaults": {}
- },
- "kling-3-pro": {
-  "mode": "video",
-  "variant": "t2v",
-  "params": {
-   "aspect_ratio": [
-    "16:9",
-    "9:16",
-    "1:1"
-   ],
-   "duration": [
-    "5s",
-    "10s"
-   ]
-  },
-  "defaults": {}
- },
- "minimax-h3-max": {
-  "mode": "video",
-  "variant": "t2v",
-  "params": {
-   "aspect_ratio": [
-    "21:9",
-    "16:9",
-    "4:3",
-    "1:1",
-    "3:4",
-    "9:16"
-   ],
-   "resolution": [
-    "768P",
-    "480P",
-    "1080P"
-   ]
-  },
-  "defaults": {
-   "aspect_ratio": "16:9"
-  }
- },
- "minimax-h3-max-turbo": {
-  "mode": "video",
-  "variant": "t2v",
-  "params": {
-   "aspect_ratio": [
-    "21:9",
-    "16:9",
-    "4:3",
-    "1:1",
-    "3:4",
-    "9:16"
-   ],
-   "resolution": [
-    "768P",
-    "480P",
-    "1080P"
-   ]
-  },
-  "defaults": {
-   "aspect_ratio": "16:9"
-  }
- },
- "gemini-omni-flash": {
-  "mode": "video",
-  "variant": "t2v",
-  "params": {
-   "aspect_ratio": [
-    "16:9",
-    "9:16"
-   ]
-  },
-  "defaults": {
-   "duration": "8s"
-  }
- },
- "kling-2-6-pro": {
-  "mode": "video",
-  "variant": "t2v",
-  "params": {
-   "aspect_ratio": [
-    "16:9",
-    "9:16",
-    "1:1"
-   ],
-   "duration": [
-    "5s",
-    "10s"
-   ]
-  },
-  "defaults": {}
+  "variant": "t2v"
  },
  "seedance-2.0-fast": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "720p"
+  },
+  "family": "generic-video",
+  "max_count": 8,
   "mode": "video",
-  "variant": "t2v",
   "params": {
    "aspect_ratio": [
     "16:9",
@@ -544,16 +899,36 @@
     "21:9",
     "adaptive"
    ],
+   "duration": [
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
+   ],
    "resolution": [
     "480p",
     "720p"
    ]
   },
-  "defaults": {}
+  "variant": "t2v"
  },
- "seedance-1-5-pro": {
+ "seedance-2.0-mini": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "720p"
+  },
+  "family": "generic-video",
+  "max_count": 8,
   "mode": "video",
-  "variant": "t2v",
   "params": {
    "aspect_ratio": [
     "16:9",
@@ -564,11 +939,211 @@
     "21:9",
     "adaptive"
    ],
+   "duration": [
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s"
+   ],
    "resolution": [
     "480p",
     "720p"
    ]
   },
-  "defaults": {}
+  "variant": "t2v"
+ },
+ "seedance-2.5": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "720p"
+  },
+  "family": "generic-video",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16",
+    "4:3",
+    "3:4",
+    "1:1",
+    "21:9",
+    "adaptive"
+   ],
+   "duration": [
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s",
+    "16s",
+    "17s",
+    "18s",
+    "19s",
+    "20s",
+    "21s",
+    "22s",
+    "23s",
+    "24s",
+    "25s",
+    "26s",
+    "27s",
+    "28s",
+    "29s",
+    "30s"
+   ],
+   "resolution": [
+    "480p",
+    "720p",
+    "1080p"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "seedream-4-5": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "resolution": "2K"
+  },
+  "family": "seedream-pixels-45",
+  "max_count": 8,
+  "mode": "image",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "4:3",
+    "1:1",
+    "3:4",
+    "9:16"
+   ],
+   "resolution": [
+    "2K",
+    "4K"
+   ]
+  },
+  "variant": "t2i"
+ },
+ "seedream-5-0": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "resolution": "2K"
+  },
+  "family": "seedream-pixels-50",
+  "max_count": 8,
+  "mode": "image",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "4:3",
+    "1:1",
+    "3:4",
+    "9:16"
+   ],
+   "resolution": [
+    "2K",
+    "3K"
+   ]
+  },
+  "variant": "t2i"
+ },
+ "veo-3-1": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "4s",
+   "resolution": "720p"
+  },
+  "family": "generic-video",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16"
+   ],
+   "duration": [
+    "4s",
+    "6s",
+    "8s"
+   ],
+   "resolution": [
+    "720p",
+    "1080p",
+    "4k"
+   ]
+  },
+  "variant": "t2v"
+ },
+ "wan-3-0": {
+  "defaults": {
+   "aspect_ratio": "16:9",
+   "duration": "5s",
+   "resolution": "720p"
+  },
+  "family": "wan-3",
+  "max_count": 8,
+  "mode": "video",
+  "params": {
+   "aspect_ratio": [
+    "16:9",
+    "9:16",
+    "4:3",
+    "1:1",
+    "3:4",
+    "adaptive"
+   ],
+   "duration": [
+    "2s",
+    "3s",
+    "4s",
+    "5s",
+    "6s",
+    "7s",
+    "8s",
+    "9s",
+    "10s",
+    "11s",
+    "12s",
+    "13s",
+    "14s",
+    "15s",
+    "16s",
+    "17s",
+    "18s",
+    "19s",
+    "20s",
+    "21s",
+    "22s",
+    "23s",
+    "24s",
+    "25s",
+    "26s",
+    "27s",
+    "28s",
+    "29s",
+    "30s"
+   ],
+   "resolution": [
+    "480p",
+    "720p",
+    "1080p"
+   ]
+  },
+  "variant": "t2v"
  }
 }

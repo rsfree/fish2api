@@ -279,11 +279,11 @@ POST /v1/images/generations
 | --- | --- |
 | `model` | Fish 的图像模型，`GET /v1/models` 列出的 `fish-…` 那些（如 `fish-nano-banana`、`fish-seedream-5-0`、`fish-gpt-image-2`）；前缀可带可不带，不填用 `nano-banana`。 |
 | `prompt` | 画面描述。 |
-| `n` | 张数，默认 `1`；每个模型的上限由 Fish 决定。 |
+| `n` | 张数，默认 `1`，上限 `8`（按各模型档位表的 `max_count`）。 |
 | `size` | 换成最接近的比例：`1:1`、`16:9`、`9:16`、`4:3`、`3:4`、`3:2`、`2:3`；不给或认不出用 `1:1`。 |
-| `quality` | `high` 或 `hd` 时用 2K，其他用 1K。 |
+| `quality` | `high` 或 `hd` 时用 2K，其他用 1K；模型没有该档位时自动吸附到最近的合法档。 |
 | `response_format` | `url`（默认）或 `b64_json`。 |
-| `extra_fields` | Fish 自己的参数：`aspect_ratio`、`image_size`、`params`（其他计价档位参数原样带上），优先于上面的 `size` / `quality`。直接调本服务时放顶层也行；**经 new-api 转发时只有 `extra_fields` 会原样保留**。 |
+| `extra_fields` | Fish 档位：`aspect_ratio`、`image_size`（`1K`/`2K`/`4K` 档位，或 `1088x608` 像素串）、`params`（其他档位键）。优先于上面的 `size` / `quality`；**不认识的键直接 400**，不会静默丢弃。直接调本服务时放顶层也行；**经 new-api 转发时只有 `extra_fields` 会原样保留**。 |
 
 同步等出图（约 1 分钟，最多 4 分钟），返回：
 
@@ -335,14 +335,26 @@ POST /api/web/media
 | 字段 | 说明 |
 | --- | --- |
 | `model` | 模型 ID（不带 `fish-` 前缀），见 `/api/web/media/models`。 |
-| `variant` | `t2i` 文生图、`t2v` 文生视频。 |
-| `mode` | `image` / `video`，不填按 `variant` 推断。 |
-| `count` | 张数，默认 `1`。 |
-| `params` | 计价档位参数，键用下划线写法，必须和 Fish 的计价档位完全对上（`aspect_ratio`、`image_size`、`resolution`、`duration`），对不上会报 400。 |
+| `variant` | `t2i` 文生图、`t2v` 文生视频；不填用档位表的默认值。 |
+| `mode` | `image` / `video`，不填用档位表的默认值。 |
+| `count` | 张数，默认 `1`，上限 `8`。 |
+| `params` | **面板档位**，不是上游原始键：`aspect_ratio`、`resolution`、`image_size`（档位或像素串）、`quality`、`reasoning`、`duration`（`5` 或 `5s`）、`with_audio`。服务端按模型族折算成上游键名与像素尺寸（如 `image_size:"1088x608"`、`image_size:{width,height}`、`reasoning_effort`、`ratio`），不认识的键或非法档位直接 400。 |
 | `prompt` | 画面描述。 |
 | `wait` | `0` = 下单后马上返回任务号；大于 0 = 最多等这么多秒，把结果一起返回。 |
 
 返回 `group_id`、`credits_charged`；等到结果时 `result.results[i].mediaItem` 里有 `url`（Fish 的原始地址，要登录态）和 `sigUrl`（本服务的签名代理地址）。查进度：`GET /api/web/media/{group_id}?wait=秒`；下载：`GET /api/web/media/file?url=…&sig=…`。
+
+可用模型与档位：`GET /api/web/media/schema`（内置 32 个图像/视频模型，含每个模型的比例、分辨率、质量、时长选项和默认值）。面板下拉也只列这张表里的模型——没有档位表的模型折不出计价参数，选了只会 400。参数族不同，上游键名并不统一：
+
+| 模型族 | 上游 params 实际形状 |
+| --- | --- |
+| `nano-banana` / `gemini-3-pro-image` | `{"aspect_ratio":"16:9","image_size":"1K"}`（档位串） |
+| `seedream-4-5` / `seedream-5-0` | `{"watermark":false,"image_size":"2560x1440"}`（像素串） |
+| `gpt-image-2` / `2.5` | `{"quality":"medium","image_size":"1088x608"}`；`2.6` 另带 `reasoning_effort` |
+| `minimax-h3-image` | `{"image_size":{"width":1376,"height":768},"output_format":"jpeg"}` |
+| 视频 | `duration` 是数字秒；`kling-3-pro` 要字符串、`seedance-1.5` 的比例键叫 `ratio` |
+
+这些都是服务端自动换算的，调用方只写面板档位。
 
 ## 接入 new-api
 
