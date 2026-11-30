@@ -299,14 +299,25 @@ func apiKeyHeaders(r *http.Request) map[string]string {
 }
 
 // resolveWebCred 网页 JWT 来源:X-Fish-Web-Token > 账号库(X-Account / ?account= 指定,否则轮询)> FISH_WEB_TOKEN。
-func resolveWebCred(r *http.Request) (*WebCred, error) { return resolveCred(r, false) }
+func resolveWebCred(r *http.Request) (*WebCred, error) { return resolveCred(r, false, false) }
 
-// resolveCred 同上;spend=true 是合成这种花套餐额度的请求,轮询时跳过额度用完的账号。
-func resolveCred(r *http.Request, spend bool) (*WebCred, error) {
+// resolveWebCredImage 给生图用:除了跳过额度用完的号,还要跳过「今天 3 张已用完」的号。
+func resolveWebCredImage(r *http.Request) (*WebCred, error) { return resolveCred(r, true, true) }
+
+// resolveCred 同上;spend=true 是花套餐额度的请求,轮询时跳过额度用完的账号;
+// image=true 再叠加生图的每日限额过滤(见 Account.imageLeft)。
+func resolveCred(r *http.Request, spend, image bool) (*WebCred, error) {
 	if t := r.Header.Get("X-Fish-Web-Token"); t != "" {
 		return &WebCred{Token: t}, nil
 	}
-	cred, err := store.Pick(cmp.Or(r.Header.Get("X-Account"), r.URL.Query().Get("account")), spend)
+	name := cmp.Or(r.Header.Get("X-Account"), r.URL.Query().Get("account"))
+	var cred *WebCred
+	var err error
+	if image {
+		cred, err = store.PickImage(name)
+	} else {
+		cred, err = store.Pick(name, spend)
+	}
 	if err == nil {
 		recOf(r).Account = cred.Account.Name // 请求记录里记下实际用的账号(见 admin.go)
 		return cred, nil
@@ -585,7 +596,7 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 			return
 		}
 	}
-	cred, err := resolveCred(r, true)
+	cred, err := resolveCred(r, true, false)
 	if err != nil {
 		fail(w, 401, err.Error())
 		return

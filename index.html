@@ -561,7 +561,7 @@ function renderAccounts(){
     }
     btns+='<button class="sm" data-act="token">更新 token</button> <button class="sm danger" data-act="del">删除</button>';
     return '<tr data-name="'+esc(a.name)+'"><td><b>'+esc(a.name)+'</b></td><td>'+esc(a.email)+'</td>'+
-      '<td>'+statusTag(a)+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
+      '<td>'+statusTag(a)+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+(a.image_left===0?' <span class="tag t-dim" title="今天 '+((a.image_limit||3))+' 张免费生图已用完,明天自动恢复;合成不受影响">生图用完</span>':'')+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
       '<td>'+balanceCell(a)+'</td><td style="white-space:nowrap">'+btns+'</td></tr>';
   }).join('');
 }
@@ -1129,7 +1129,8 @@ var SETS=[
     ['ACCESS_KEY','管理员密钥','','登录面板用,至少 8 位,保存后马上生效;没设置时谁都能访问','pw']]],
   ['账号与 token',[
     ['TOKEN_VERIFY_INTERVAL_SECONDS','token 验证间隔(秒)','600','多久向 fish 确认一次 token 还能用,失效的提前踢掉'],
-    ['ACCOUNT_COOLDOWN_SECONDS','失败冷却(秒)','30','账号被 fish 限流或报错后,这段时间里轮询跳过它']]],
+    ['ACCOUNT_COOLDOWN_SECONDS','失败冷却(秒)','30','账号被 fish 限流或报错后,这段时间里轮询跳过它'],
+    ['IMAGE_DAILY_LIMIT','每日生图上限(张/号)','3','非会员号 fish 免费档每天 3 张;会员号按实际填高']]],
   ['结果缓存',[
     ['CACHE_MAX_MB','缓存上限(MB)','256','同样的文字 + 声音 + 参数直接回放,不扣额度;0 = 关闭'],
     ['CACHE_MAX_ITEM_MB','单条上限(MB)','16','比这大的音频不缓存'],

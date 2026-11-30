@@ -92,6 +92,8 @@ type Account struct {
 	LastCheck     float64   `json:"last_check,omitempty"` // 上次向上游验证通过的时间
 	LastError     string    `json:"last_error,omitempty"`
 	CreditOut     *float64  `json:"credit_out,omitempty"` // 额度用完那一刻的余额;非空 = 合成的轮询跳过它,余额涨回来才放回(见 RefreshLoop)
+	ImageDay      string    `json:"image_day,omitempty"`  // 生图计数的本地日期 YYYY-MM-DD;跨天自动归零
+	ImageUsed     int       `json:"image_used,omitempty"` // 当天已下单的图片张数;非会员号 fish 免费档每天 3 张
 	lastAttempt   time.Time // 上次自动登录失败的时间,用于退避
 	cooldownUntil time.Time // 上游 429/5xx 后的冷却截止,轮询期间跳过它
 	creditProbe   time.Time // 上次去看它余额有没有恢复的时间
@@ -232,6 +234,52 @@ func (s *AccountStore) Invalidate(name, reason string) {
 	}
 }
 
+// imageDailyLimit 每个号每天能出的图数。fish 免费档(非会员)是 3 张/天,会员更高;
+// 上游额度规则变了就改这个值,不用动代码。
+func imageDailyLimit() int { return envInt("IMAGE_DAILY_LIMIT", 3) }
+
+// imageLeft 今天还剩几张。只读:跨天时按日期过滤,不改字段(写盘发生在 NoteImageGenerated)。
+func (a *Account) imageLeft() int {
+	used := 0
+	if a.ImageDay == time.Now().Format("2006-01-02") {
+		used = a.ImageUsed
+	}
+	if left := imageDailyLimit() - used; left > 0 {
+		return left
+	}
+	return 0
+}
+
+// NoteImageGenerated 成功下单后按张数累计今天的用量;跨天自动重新计数。
+func (s *AccountStore) NoteImageGenerated(name string, n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return
+	}
+	today := time.Now().Format("2006-01-02")
+	if a.ImageDay != today {
+		a.ImageDay, a.ImageUsed = today, 0
+	}
+	a.ImageUsed += n
+}
+
+// MarkImageExhausted 上游明确回「今日免费额度用完」时调用:直接把今天记满,
+// 生图轮询不再选它(TTS 不受影响 —— 两条额度的口径不同)。
+func (s *AccountStore) MarkImageExhausted(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return
+	}
+	a.ImageDay, a.ImageUsed = time.Now().Format("2006-01-02"), imageDailyLimit()
+}
+
 // Cooldown 给账号加一段冷却,期间轮询跳过它(上游 429/5xx 时用);用 X-Account 指定名字的请求不受影响。
 func (s *AccountStore) Cooldown(name string, d time.Duration) {
 	s.mu.Lock()
@@ -294,6 +342,16 @@ func (s *AccountStore) usable(a *Account) bool {
 // Pick 选择账号:指定名字 > 可用账号轮询;spend=true(合成这种花套餐额度的请求)时轮询跳过额度用完的。
 // 返回的是快照,可在锁外使用。
 func (s *AccountStore) Pick(name string, spend bool) (*WebCred, error) {
+	return s.pick(name, spend, false)
+}
+
+// PickImage 给生图用:在 Pick 基础上再跳过「今天免费额度用完」的号。
+// 显式指定 name 时不拦(可能是会员号,额度口径不同,交给上游判)。
+func (s *AccountStore) PickImage(name string) (*WebCred, error) {
+	return s.pick(name, true, true)
+}
+
+func (s *AccountStore) pick(name string, spend, image bool) (*WebCred, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var a *Account
@@ -309,6 +367,9 @@ func (s *AccountStore) Pick(name string, spend bool) (*WebCred, error) {
 		now := time.Now()
 		for _, x := range s.Accounts {
 			if !s.usable(x) || (spend && x.CreditOut != nil) {
+				continue
+			}
+			if image && x.imageLeft() <= 0 { // 今天 3 张已经用完,留给 TTS 和其他号
 				continue
 			}
 			if now.Before(x.cooldownUntil) {
@@ -365,6 +426,7 @@ func (s *AccountStore) view(a *Account) map[string]any {
 	v := map[string]any{
 		"name": a.Name, "email": a.Email, "has_password": a.Password != "", "provider": a.Provider,
 		"status": a.Status, "usable": s.usable(a), "credit_out": a.CreditOut != nil, "last_error": a.LastError, "user_id": a.UserID,
+		"image_left": a.imageLeft(), "image_limit": imageDailyLimit(),
 		"team_id": a.TeamID, "workspace_id": a.WorkspaceID,
 		"expires_at": rfc3339(a.Exp), "last_login": rfc3339(a.LastLogin), "last_check": rfc3339(a.LastCheck),
 		"seconds_left": nil, "token_preview": "",

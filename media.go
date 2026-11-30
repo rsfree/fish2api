@@ -122,61 +122,112 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 	if in.Count < 1 {
 		in.Count = 1
 	}
-	cred, err := resolveWebCred(r)
-	if err != nil {
-		fail(w, 401, err.Error())
-		return
-	}
+	// 选号:生图要额外跳过「今天 N 张已用完」的号(非会员免费档 3 张/天)。
+	// 显式 X-Account 时按用户指定,不自动换号。
+	explicit := r.Header.Get("X-Account") != "" || r.URL.Query().Get("account") != ""
 	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
 	defer cancel()
-
-	// 1) 计价(上游要求下单时带 expectedCredits 与 pricingVersion 锁价)
 	priceBody := mediaPriceBody{ModelID: in.Model, VariantKey: in.Variant, Mode: in.Mode, Count: in.Count, Params: in.Params}
-	status, pb, err := mediaPrice(ctx, cred, priceBody)
-	if err != nil {
-		fail(w, 502, "计价请求失败: "+err.Error())
-		return
-	}
-	if status != 200 {
-		mediaError(w, status, pb)
-		return
-	}
+
+	var groupID string
+	var cred *WebCred
 	var price struct {
 		Credits        int    `json:"credits"`
 		PricingVersion string `json:"pricingVersion"`
 	}
-	if json.Unmarshal(pb, &price) != nil || price.Credits == 0 {
-		fail(w, 502, "计价响应解析失败: "+string(pb))
-		return
-	}
+	for attempt := 0; attempt < 2; attempt++ {
+		var err error
+		cred, err = resolveWebCredImage(r)
+		if err != nil {
+			if attempt == 0 { // 一个可用号都没有:沿用合成路径的 401 语义
+				fail(w, 401, err.Error())
+				return
+			}
+			break // 换号时没有余量了,统一走下面的 429
+		}
 
-	// 2) 下单
-	genBody := map[string]any{
-		"modelId":         in.Model,
-		"variantKey":      in.Variant,
-		"mode":            in.Mode,
-		"count":           in.Count,
-		"params":          in.Params,
-		"prompt":          in.Prompt,
-		"clientRequestId": uuid.NewString(),
-		"expectedCredits": price.Credits,
-		"pricingVersion":  price.PricingVersion,
-	}
-	payload, _ := json.Marshal(genBody)
-	resp, err := upRequest(ctx, "POST", "/tools/image-video/generate", webHeaders(cred), payload)
-	if err != nil {
-		fail(w, 502, "下单请求失败: "+err.Error())
-		return
-	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
+		// 1) 计价(上游要求下单时带 expectedCredits 与 pricingVersion 锁价)
+		status, pb, err := mediaPrice(ctx, cred, priceBody)
+		if err != nil {
+			fail(w, 502, "计价请求失败: "+err.Error())
+			return
+		}
+		if status != 200 {
+			mediaError(w, status, pb)
+			return
+		}
+		if json.Unmarshal(pb, &price) != nil || price.Credits == 0 {
+			fail(w, 502, "计价响应解析失败: "+string(pb))
+			return
+		}
+
+		// 2) 下单
+		genBody := map[string]any{
+			"modelId":         in.Model,
+			"variantKey":      in.Variant,
+			"mode":            in.Mode,
+			"count":           in.Count,
+			"params":          in.Params,
+			"prompt":          in.Prompt,
+			"clientRequestId": uuid.NewString(),
+			"expectedCredits": price.Credits,
+			"pricingVersion":  price.PricingVersion,
+		}
+		payload, _ := json.Marshal(genBody)
+		resp, err := upRequest(ctx, "POST", "/tools/image-video/generate", webHeaders(cred), payload)
+		if err != nil {
+			fail(w, 502, "下单请求失败: "+err.Error())
+			return
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+
+		// 限流与额度:媒体路径原来完全没处理,会把同一个号打死
+		if cred.Account != nil && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
+			store.Cooldown(cred.Account.Name, accountCooldown())
+			logf("账号 %s 生图上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, accountCooldown())
+		}
+		if cred.Account != nil && resp.StatusCode == 402 {
+			if bal, ok := packageBalance(cred); ok {
+				store.SetCreditOut(cred.Account.Name, bal)
+				logf("账号 %s 生图额度用完(还剩 %.0f),合成与生图都先跳过它", cred.Account.Name, bal)
+			}
+		}
+
+		if resp.StatusCode == 200 {
+			var group struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(b, &group) != nil || group.ID == "" {
+				fail(w, 502, "下单响应里没有任务 id: "+string(b))
+				return
+			}
+			groupID = group.ID
+			if cred.Account != nil { // 记账:每号每天的免费生图额度有限
+				store.NoteImageGenerated(cred.Account.Name, in.Count)
+				store.Save()
+			}
+			break
+		}
+
 		// 上游 4xx 的 body 形如 {"code":"FREE_IMAGE_DAILY_LIMIT_REACHED",...},转成易读 detail
 		var ue struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
 		}
-		if json.Unmarshal(b, &ue) != nil || ue.Code == "" {
+		_ = json.Unmarshal(b, &ue)
+
+		if ue.Code == "FREE_IMAGE_DAILY_LIMIT_REACHED" {
+			if cred.Account != nil {
+				store.MarkImageExhausted(cred.Account.Name)
+				store.Save()
+				logf("账号 %s 今日免费生图额度已用完,换号重试", cred.Account.Name)
+			}
+			if !explicit && attempt == 0 {
+				continue // 换一个还有额度的号再来一次
+			}
+		}
+		if ue.Code == "" {
 			mediaError(w, resp.StatusCode, b)
 			return
 		}
@@ -186,26 +237,23 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	var group struct {
-		ID string `json:"id"`
-	}
-	if json.Unmarshal(b, &group) != nil || group.ID == "" {
-		fail(w, 502, "下单响应里没有任务 id: "+string(b))
+	if groupID == "" {
+		fail(w, 429, fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit()))
 		return
 	}
 
 	// 3) wait>0:同步轮询到完成(方便 curl 一把梭);否则立刻返回 group_id
 	if in.Wait <= 0 {
 		writeJSON(w, 200, map[string]any{
-			"group_id": group.ID, "status": "generating",
+			"group_id": groupID, "status": "generating",
 			"credits_charged": price.Credits,
-			"poll":            "GET /api/web/media/" + group.ID,
+			"poll":            "GET /api/web/media/" + groupID,
 		})
 		return
 	}
-	result := pollMediaGroup(r.Context(), cred, group.ID, time.Duration(in.Wait)*time.Second)
+	result := pollMediaGroup(r.Context(), cred, groupID, time.Duration(in.Wait)*time.Second)
 	writeJSON(w, 200, map[string]any{
-		"group_id": group.ID, "credits_charged": price.Credits, "result": result,
+		"group_id": groupID, "credits_charged": price.Credits, "result": result,
 	})
 }
 

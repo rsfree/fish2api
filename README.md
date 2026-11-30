@@ -66,6 +66,7 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 | `RECAPTCHA_ALLOW_DOWNLOAD` | `0` | `1` = 找不到浏览器时让 rod 自己下载无头内核；正式镜像自带 Chrome，不需要。 |
 | `LOGIN_NO_SANDBOX` | `0` | `1` = 给浏览器加 `--no-sandbox`。容器里以 root 运行会自动加；受限的本地环境（Chrome 沙箱被拦，表现为页面一建就 EOF）可手动打开。 |
 | `LOGIN_DEBUG` | `0` | `1` = 登录时打印指纹快照、`/user/token` 请求的 recaptcha 长度与响应码，排查评分问题用。 |
+| `IMAGE_DAILY_LIMIT` ✎ | `3` | 每个账号每天能出几张图。fish 非会员免费档是 3 张/天；会员号按实际调高。用完的号在生图轮询里自动跳过，合成（TTS）不受影响。 |
 
 旧的本地模式（在电脑上直接跑、弹窗登录、把 token 推给服务器）已不再维护，相关变量 `PUSH_URL` / `PUSH_KEY`、`LOGIN_HEADLESS`、`LOGIN_TIMEOUT_SECONDS`、`LOGIN_INTERACTIVE_TIMEOUT_SECONDS`、`RECAPTCHA_HEADED`、`TOKEN_REFRESH_MARGIN_SECONDS` 只在那种模式下有用。
 
@@ -116,6 +117,8 @@ curl -X POST https://tts.example.com/api/web/tts \
 - **自动续期**：token 失效后按账号的「续期方式」重新登录。
   - **邮箱密码**（`provider` 留空、填了密码）：无头 Chromium 按真人节奏填表并提交，服务器上也能用，不需要显示器，也不需要先拷配置目录。
   - **GitHub / Google**（`provider` 设成 github / google）：服务用无头浏览器重走一遍 OAuth。服务器上没法弹窗，要先在电脑上用这个账号登录一次，把配置目录 `browser-profile/<账号名>` 拷到服务器的 `/data/browser-profile/` 下；里面的登录态一般能撑几个月。
+- **生图额度**：图像/视频生成按「每号每天 N 张」计（`IMAGE_DAILY_LIMIT`，默认 3，对应 fish 非会员免费档）。成功下单即计数，跨天自动归零；上游回 `FREE_IMAGE_DAILY_LIMIT_REACHED` 时把该号当天直接记满并换号重试。额度用完的号只在生图里被跳过，合成照常使用。
+- **上游限流**：合成与生图两条路径都会在 429/5xx 后冷却该号（`ACCOUNT_COOLDOWN_SECONDS`，默认 30 秒），402 则按额度用完摘除。冷却只影响轮询，`X-Account` 指定的请求不受影响。
 - **选账号**：`/api/web/*` 带 `X-Account: <账号名>`（或 `?account=`）用指定账号；不带就在可用账号间轮询；再不行用请求头 `X-Fish-Web-Token` 或 `FISH_WEB_TOKEN`；都没有返回 401。
 
 ## 鉴权
