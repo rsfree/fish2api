@@ -147,12 +147,12 @@ func harvestRecaptcha() (string, error) {
 // openRecaptchaBrowser 打开收割浏览器:优先持久化目录;目录被强杀残留的孤儿进程锁住时
 // 清掉重建(丢一次空密码检查的缓存);实在不行退回一次性临时目录。
 func openRecaptchaBrowser(headed bool) (b *rod.Browser, cleanup func(), dir string, err error) {
-	if b, cleanup, err = newBrowser(recaptchaDir, !headed); err == nil {
+	if b, cleanup, err = newBrowser(recaptchaDir, !headed, true); err == nil {
 		return b, cleanup, recaptchaDir, nil
 	}
 	firstErr := err
 	_ = os.RemoveAll(recaptchaDir) // 锁也可能来自目录里的残留文件,能删多少删多少
-	if b, cleanup, err = newBrowser(recaptchaDir, !headed); err == nil {
+	if b, cleanup, err = newBrowser(recaptchaDir, !headed, true); err == nil {
 		logf("recaptcha 配置目录曾被锁住(疑似强杀残留),已重建: %v", firstErr)
 		return b, cleanup, recaptchaDir, nil
 	}
@@ -161,7 +161,7 @@ func openRecaptchaBrowser(headed bool) (b *rod.Browser, cleanup func(), dir stri
 	if terr != nil {
 		return nil, nil, "", firstErr
 	}
-	if b, cleanup, err = newBrowser(tmp, !headed); err != nil {
+	if b, cleanup, err = newBrowser(tmp, !headed, true); err != nil {
 		_ = os.RemoveAll(tmp)
 		return nil, nil, "", err
 	}

@@ -13,7 +13,7 @@ fish2api 是一个用 Docker 部署的 Fish Audio 网关。它把 [fish.audio](h
 - Fish 官方接口同款：`/compat/v1/audio/speech`、`/model`，原来直连 `api.fish.audio` 的插件换个地址和 key 就能用；允许浏览器跨域调用
 - 图像/视频：`POST /api/web/media`，封装网页「图像与视频」工具；视频要 plus 套餐
 - 官方 API 模式：`POST /api/tts`，用 Fish 官方 API key，扣 API 积分
-- 多账号：可用账号间轮询；被上游限流或报错的账号冷却一段时间；额度用完的账号自动跳过、余额恢复后放回；每 10 分钟向上游验证 token，失效的提前踢掉；GitHub / Google 登录的账号能自动续期
+- 多账号：可用账号间轮询；被上游限流或报错的账号冷却一段时间；额度用完的账号自动跳过、余额恢复后放回；每 10 分钟向上游验证 token，失效的提前踢掉；邮箱密码 / GitHub / Google 登录的账号都能自动续期（密码登录在无头 Chromium 里完成）
 - 结果缓存：同文字 + 同声音 + 同参数直接回放，不扣额度、秒回
 - 请求记录：每次合成谁调的、用了哪个账号、成没成功、花了多久，都能在面板查和汇总；缓存里还在的音频能回放
 - 在线设置：缓存、冷却、验证间隔、人机验证等，在面板改完保存马上生效
@@ -34,7 +34,7 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 ├─ cache.go             # 结果缓存
 ├─ login.go             # 浏览器登录（旧本地模式用）
 ├─ index.html           # 管理面板（编译时打进程序）
-├─ Dockerfile           # 镜像：Go 程序 + Alpine chromium
+├─ Dockerfile           # 镜像：Go 程序 + 官方 Chrome（登录要过 reCAPTCHA，需要 WebGL）
 ├─ docker-compose.yml   # Docker Compose 部署
 └─ client_test.py       # 命令行自测脚本
 ```
@@ -48,7 +48,7 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 | `ACCESS_KEY` ✎ | 无 | 管理员密钥。设了之后 `/api/*`、`/v1/*` 都要带密钥，公网部署必设。 |
 | `HOST` / `PORT` | 镜像里 `0.0.0.0` / `8765` | 监听地址。 |
 | `ACCOUNTS_FILE` | 镜像里 `/data/accounts.json` | 账号库路径；`config.json`、`requests.jsonl` 放在同一个目录。 |
-| `DISABLE_LOGIN` | 镜像里 `1` | 服务器模式：容器没有显示器，关掉弹窗登录，token 靠书签或粘贴送进来。 |
+| `DISABLE_LOGIN` | 镜像里 `1` | 服务器模式：容器没有显示器，关掉**弹窗**登录。邮箱密码的无头自动登录不受影响（它不需要显示器）。 |
 | `TOKEN_VERIFY_INTERVAL_SECONDS` ✎ | `600` | 多久向上游验证一次 token 还能用。 |
 | `TOKEN_CHECK_INTERVAL_SECONDS` | `60` | 后台巡检周期。 |
 | `ACCOUNT_COOLDOWN_SECONDS` ✎ | `30` | 账号被上游 429/5xx 后冷却多久，期间轮询跳过它（`X-Account` 指定的不受影响）。 |
@@ -62,7 +62,9 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 | `FISH_API_KEY` ✎ | 无 | 官方 API key，`/api/tts` 用。 |
 | `FISH_WEB_TOKEN` ✎ | 无 | 兜底网页 token：账号库里没有可用账号时用它。 |
 | `MEDIA_SIGN_SECRET` | 从 `ACCESS_KEY` 派生 | 图片/视频签名下载链接用的密钥，一般不用设。 |
-| `RECAPTCHA_ALLOW_DOWNLOAD` | `0` | `1` = 找不到浏览器时让 rod 自己下载无头内核；正式镜像自带 chromium，不需要。 |
+| `RECAPTCHA_ALLOW_DOWNLOAD` | `0` | `1` = 找不到浏览器时让 rod 自己下载无头内核；正式镜像自带 Chrome，不需要。 |
+| `LOGIN_NO_SANDBOX` | `0` | `1` = 给浏览器加 `--no-sandbox`。容器里以 root 运行会自动加；受限的本地环境（Chrome 沙箱被拦，表现为页面一建就 EOF）可手动打开。 |
+| `LOGIN_DEBUG` | `0` | `1` = 登录时打印指纹快照、`/user/token` 请求的 recaptcha 长度与响应码，排查评分问题用。 |
 
 旧的本地模式（在电脑上直接跑、弹窗登录、把 token 推给服务器）已不再维护，相关变量 `PUSH_URL` / `PUSH_KEY`、`LOGIN_HEADLESS`、`LOGIN_TIMEOUT_SECONDS`、`LOGIN_INTERACTIVE_TIMEOUT_SECONDS`、`RECAPTCHA_HEADED`、`TOKEN_REFRESH_MARGIN_SECONDS` 只在那种模式下有用。
 
@@ -75,7 +77,7 @@ echo "ACCESS_KEY=$(openssl rand -hex 24)" > .env
 docker compose up -d --build
 ```
 
-- 镜像 = Go 程序 + Alpine 的 chromium（约 +200MB），chromium 专门用来取网页合成要的人机验证；
+- 镜像 = Go 程序 + 官方 Google Chrome（Debian slim 底座，未压缩约 1.5GB）：Chrome 既用来取网页合成要的人机验证，也用来按邮箱密码自动登录。不用 Alpine 的 chromium 是因为它在无头环境里拿不到 WebGL，密码登录会被 reCAPTCHA 判死。
 - 容器只监听 `127.0.0.1:8765`，交给反代做 HTTPS。反代也跑在 Docker 里的话，在同目录建 `docker-compose.override.yml` 把 `fish2api` 加进反代所在的网络（这个文件不进仓库），反代就能按容器名访问 `fish2api:8765`；
 - 数据都在 `./data`，升级时拉新代码再 `docker compose up -d --build`，数据不受影响。
 
@@ -100,7 +102,7 @@ curl -X POST https://tts.example.com/api/web/tts \
 ## 首次使用流程
 
 1. 打开域名，输入 `.env` 里的 `ACCESS_KEY`。想换成好记的，在「设置」里改，保存马上生效。
-2. 「账号」→「+ 添加账号」，再点「更新 token」：把弹窗里的书签按钮拖到书签栏，用你平时的浏览器登录 fish.audio，在它的页面上点一下书签，token 就自动发过来。也可以在 fish.audio 按 F12 → Application → Local Storage 复制 `token` 粘贴进去。
+2. 「账号」→「+ 添加账号」，填邮箱 + 密码保存即可：服务会在无头 Chromium 里按真人节奏填表登录，拿到 token（这一步用了几十秒是正常的）。也可以点「更新 token」：把弹窗里的书签按钮拖到书签栏，用你平时的浏览器登录 fish.audio，在它的页面上点一下书签，token 就自动发过来。
 3. 「API Keys」→「+ 发放新 Key」，写上给谁用（比如 new-api、酒馆）。
 4. 「语音合成」里试一句，「请求记录」里能看到这一条。
 5. 按下面「接入 new-api」把它加成渠道。
@@ -109,7 +111,9 @@ curl -X POST https://tts.example.com/api/web/tts \
 
 - 网页 token 是不透明的会话串（UUID），没有过期时间，只能靠向上游 `/user/self` 验证（401 = 失效）。服务每 10 分钟验证一次，失效的会被标成 `login_failed`、不再参与轮询，拿到新 token 后恢复。
 - 合成时上游回 401：设了续期方式的账号会先重新登录、再重放这次请求；不行就丢掉这个 token（存盘），这次请求返回 401，下一次请求换别的账号。
-- **自动续期**：账号的「续期方式」设成 GitHub / Google 时，token 失效后服务会用无头浏览器重新走一遍 OAuth 登录。服务器上没法弹窗，要先在电脑上用这个账号登录一次，把配置目录 `browser-profile/<账号名>` 拷到服务器的 `/data/browser-profile/` 下；里面 GitHub/Google 的登录态一般能撑几个月。邮箱密码登录要过人机验证，基本会被拦。
+- **自动续期**：token 失效后按账号的「续期方式」重新登录。
+  - **邮箱密码**（`provider` 留空、填了密码）：无头 Chromium 按真人节奏填表并提交，服务器上也能用，不需要显示器，也不需要先拷配置目录。
+  - **GitHub / Google**（`provider` 设成 github / google）：服务用无头浏览器重走一遍 OAuth。服务器上没法弹窗，要先在电脑上用这个账号登录一次，把配置目录 `browser-profile/<账号名>` 拷到服务器的 `/data/browser-profile/` 下；里面的登录态一般能撑几个月。
 - **选账号**：`/api/web/*` 带 `X-Account: <账号名>`（或 `?account=`）用指定账号；不带就在可用账号间轮询；再不行用请求头 `X-Fish-Web-Token` 或 `FISH_WEB_TOKEN`；都没有返回 401。
 
 ## 鉴权
@@ -382,7 +386,8 @@ curl https://new-api.example.com/v1/audio/speech \
 - 网页「生成语音」调 `POST /task`（`{"type": "tts", "stream": true, "backend": "drama-3", "parameters": {...}}`），响应是音频流，任务号在响应头 `task-id`。
 - 2026-10 起 `/task` 每次都要带 reCAPTCHA Enterprise 分数（`action: playground`），缺了回 400 "Missing reCAPTCHA Enterprise"。服务在无头 Chromium 里打开 fish.audio 的 `robots.txt`，执行和网页同样的脚本取分数；要等 enterprise.js 的完整接口加载完再调用，否则数据中心网络下会报 "render is not a function"。
 - 两个钱包：`/wallet/{uid}/package` 是订阅套餐（网页用，`balance` / `total` / `type`），`/wallet/{uid}/api-credit` 是 API 积分（官方 API key 用）。
-- 密码登录 `POST /user/token` 也要人机验证，自动化浏览器几乎必被拒；Google / GitHub / Apple 登录走 `/user/oauth-*`，不要求。没有续签接口，token 失效只能重新登录。
+- 密码登录 `POST /user/token`（body 是 `{email, password, recaptcha, fbp, ttp}`）要带 reCAPTCHA Enterprise token，分数不够回 400 `reCAPTCHA verification failed`。**能过评分的三个条件**（2026-11 实测，同一账号逐项对照）：① UA 里不能有 `HeadlessChrome`；② client hints 的 brands 里必须有 `Google Chrome`（Alpine 的 chromium 默认只报 Chromium）；③ 必须逐字符键入 + 鼠标轨迹，直接设值（`fill` / rod 的 `Input()`）会被判零交互。三条都做到时无头 Chromium 稳定 200，缺任一条有头也被拒。排查评分问题时可用 `LOGIN_HEADED=1` 临时改有头。
+- Google / GitHub / Apple 登录走 `/user/oauth-*`，不要求 reCAPTCHA。没有续签接口，token 失效只能重新登录。
 
 ## 安全建议
 

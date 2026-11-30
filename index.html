@@ -375,7 +375,7 @@ tr.click{cursor:pointer}
   <div class="card">
     <h3>token 怎么来</h3>
     <p><b>最稳的办法</b>:「账号」页「更新 token」里有个书签按钮,拖到书签栏;用你平时的浏览器登录 fish.audio,在它页面上点一下书签,token 就自动发过来。</p>
-    <p><b>自动续期</b>:token 没有过期时间,服务每 10 分钟向上游验证一次,失效了就按账号的「续期」方式重新登录:GitHub / Google 能在后台无头完成;邮箱密码要过 reCAPTCHA,基本会被拦。</p>
+    <p><b>自动续期</b>:token 没有过期时间,服务每 10 分钟向上游验证一次,失效了就按账号的「续期」方式重新登录。GitHub / Google 与邮箱密码都能在后台无头完成:密码登录会按真人节奏填表,并已通过 reCAPTCHA 评分。</p>
     <p><b>手动</b>:fish.audio 页面按 F12 → Application → Local Storage → 复制 <code>token</code> 的值,到「更新 token」粘贴。</p>
   </div>
   <div class="card">
@@ -395,9 +395,9 @@ tr.click{cursor:pointer}
   <p class="hint" style="margin:0 0 4px">邮箱和 token 至少填一个。密码只存在本机 accounts.json,用于自动登录续期。</p>
   <label>名称(可选,默认取邮箱前缀)</label><input id="fName">
   <label>邮箱</label><input id="fEmail" placeholder="you@example.com">
-  <div class="only-browser"><label>密码(留空 = 不用密码自动填表)</label><input id="fPass" type="password"></div>
-  <div class="only-browser"><label>自动续期方式(token 失效时程序怎么重新登录)</label>
-    <select id="fProvider"><option value="">邮箱密码自动填表(要过 reCAPTCHA,基本会被拦)</option><option value="github">GitHub 登录(推荐:第一次你在弹窗里用它登一次,以后后台自动续)</option><option value="google">Google 登录(同上,Google 偶尔会拦自动化浏览器)</option></select></div>
+  <div class="only-login"><label>密码(留空 = 不用密码自动填表)</label><input id="fPass" type="password"></div>
+  <div class="only-login"><label>自动续期方式(token 失效时程序怎么重新登录)</label>
+    <select id="fProvider"><option value="">邮箱密码自动登录(后台无头,已能过 reCAPTCHA)</option><option value="github">GitHub 登录(推荐:第一次你在弹窗里用它登一次,以后后台自动续)</option><option value="google">Google 登录(同上,Google 偶尔会拦自动化浏览器)</option></select></div>
   <label>token(可选,粘贴网页 localStorage 里的 token)</label><input id="fToken" placeholder="eyJhbGciOi…">
   <label class="only-browser" style="display:flex;gap:8px;align-items:center;margin-top:14px"><input type="checkbox" id="fInteractive"> 保存后立即弹出浏览器人工登录(密码 / Google / GitHub / Apple 都行)</label>
   <div class="dlg-btns"><button id="addCancel">取消</button><button class="primary" id="addBtn">保存</button></div>
@@ -509,6 +509,7 @@ function renderHealth(){
   $('accHint').textContent=d.browser_login
     ?'token 每 10 分钟向上游验证一次,失效了会按「续期」方式自动重新登录(GitHub / Google 不经过 reCAPTCHA;密码自动填表基本会被拦)。第一次请用「弹窗登录」在窗口里用选定的方式登一遍。'
     :'服务器上没有弹窗登录:用「更新 token」里的书签把 token 发过来,或者手动粘贴。token 每 10 分钟向上游验证一次。';
+  document.querySelectorAll('.only-login').forEach(function(e){e.style.display=(d.browser_login||d.headless_login)?'':'none'});
   document.querySelectorAll('.only-browser').forEach(function(e){e.style.display=d.browser_login?'':'none'});
   $('curlDemo').textContent='curl -X POST '+BASE+'/api/web/tts \\\n'+(d.access_key_required?'  -H "Authorization: Bearer <API Key>" \\\n':'')+
     '  -H "Content-Type: application/json" -H "X-Account: acc1" \\\n  -d \'{"text":"你好 [停顿] 世界","voice_id":"<声音ID>","backend":"drama-3"}\' \\\n  --output out.mp3';
@@ -544,11 +545,11 @@ function renderAccounts(){
     var exp=a.expires_at?'<div class="hint">'+esc(a.expires_at.replace('T',' ').slice(0,16))+'</div>':'';
     var err=a.last_error?'<div class="hint" style="max-width:240px;white-space:normal">'+esc(a.last_error)+'</div>':'';
     var btns='';
-    if(health.browser_login){
+    if(health.browser_login||health.headless_login){
       var sel=function(v){return a.provider===v||(!a.provider&&!v)?' selected':''};
       btns+='<select class="sm" data-act="provider" title="自动续期方式:token 失效时程序怎么重新登录"><option value=""'+sel('')+'>续期:密码</option><option value="github"'+sel('github')+'>续期:GitHub</option><option value="google"'+sel('google')+'>续期:Google</option></select> ';
       if(a.has_password||a.provider) btns+='<button class="sm" data-act="auto">自动续期</button> ';
-      btns+='<button class="sm" data-act="interactive">弹窗登录</button> ';
+      if(health.browser_login) btns+='<button class="sm" data-act="interactive">弹窗登录</button> ';
     }
     btns+='<button class="sm" data-act="token">更新 token</button> <button class="sm danger" data-act="del">删除</button>';
     return '<tr data-name="'+esc(a.name)+'"><td><b>'+esc(a.name)+'</b></td><td>'+esc(a.email)+'</td>'+

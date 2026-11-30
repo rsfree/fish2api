@@ -378,6 +378,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 		"accounts_total":       total,
 		"accounts_valid":       usable,
 		"browser_login":        hasBrowser && !loginDisabled, // 容器里装了 chromium 也没有显示器,登录仍不可用
+		"headless_login":       hasBrowser,                   // 无头登录(邮箱密码 / OAuth 续期)只需要浏览器,不需要显示器
 		"access_key_required":  os.Getenv("ACCESS_KEY") != "",
 		"user_api_keys":        keyCount(), // 使用者 key 数量(不回显内容)
 		"push_url":             pushURL,
