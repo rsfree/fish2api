@@ -215,6 +215,23 @@ POST /v1/audio/speech
 
 OpenAI 的 `instructions` 字段 Fish 没有对应功能，会被忽略；要控制语气请在文字里写标签。
 
+### 语音转写（暂不支持）
+
+`POST /v1/audio/transcriptions` 目前没有实现。原因不在协议，在钱包：上游 Fish 的 `/v1/asr` 只吃 **API 积分**，和订阅套餐 credits 是两个独立钱包。2026-12-01 实测：网页 token 能通过 `/v1/asr` 的认证（不是 401），但 API 余额为 0 时直接返回 `402 Insufficient API credit`；面板里 13 个号当前都是 0。
+
+以后要加，按官方能力做，不要拿官网 `/speech-to-text/` 的短音频 demo 冒充正式转写：
+
+| 维度 | 官方 `/v1/asr` |
+| --- | --- |
+| 认证 | `Authorization: Bearer <API key>`；网页 token 也能过认证，但同样扣 API 积分 |
+| 模型 | 请求头 `model: transcribe-1-pro`（推荐，≤60 分钟）或 `transcribe-1`；放 body 会被忽略 |
+| 入参 | multipart：`audio`（必填，只能一个）、`language`、`ignore_timestamps`、`tag_audio_events`、`diarize`、`num_speakers` / `min_speakers` / `max_speakers` |
+| 限制 | 单请求 ≤50 MiB、≤60 分钟；支持 WAV / MP3 / AAC / FLAC / Ogg / WebM / MOV |
+| 返回 | `text`、`duration`、`segments`（词级 `text/start/end`）、`language`、`language_code`、`request_id`；`ignore_timestamps=true` 时 `segments=[]` |
+| 计费 | $0.36 / 音频小时（API 积分），不占订阅 credits |
+
+官网 `/speech-to-text/` 页面上的 demo 走 `/task/instant`（SSE，吃订阅 credits，还会顺带跑 TTS 和对齐），时长有限，只适合演示，不适合包成正式转写 API。
+
 ### Fish 官方兼容接口（插件用）
 
 ```text
