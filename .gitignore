@@ -4,6 +4,7 @@
 *.mp3
 .env
 accounts.json*
+media_tasks.json*
 data/
 browser-profile/
 login-debug.png

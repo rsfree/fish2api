@@ -29,7 +29,9 @@ import (
 	"time"
 )
 
-const upstream = "https://api.fish.audio"
+// upstream 上游基址。生产恒为官方地址;测试里替换成假服务(见 media_async_e2e_test.go),
+// 这样整条链路(计价 → 下单 → 轮询)能离线验证,不花额度。
+var upstream = "https://api.fish.audio"
 
 // browserUA:上游 Cloudflare 会对无浏览器 UA 的 /task 等请求返回 403 挑战页
 // (2026-11 起生效;Go 默认的 Go-http-client/2.0 会被拦),所有上游请求统一带浏览器 UA。
@@ -65,14 +67,14 @@ func fail(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"detail": msg, "error": map[string]any{"message": msg, "type": "fish_tts_api"}})
 }
 
-// guard 设了 ACCESS_KEY 时 /api/*、/v1/*、/compat/* 必须带对密钥;/、/health 和公开声音库 /model 不拦,
+// guard 设了 ACCESS_KEY 时 /api/*、/v1/*、/async/*、/compat/* 必须带对密钥;/、/health 和公开声音库 /model 不拦,
 // 面板靠 /health 得知要不要密钥。
 // 两级钥匙:ACCESS_KEY=管理员(全部接口);面板「API Keys」里发的=使用者(只能调合成与查询,见 apikeys.go 的 userAllowed)。
 // 支持三种传法:Authorization: Bearer <key> / X-Api-Key: <key> / ?key=<key>(OpenAI 客户端通吃)。
 // 认出的密钥名放进请求上下文,请求记录里按它统计(没设 ACCESS_KEY 时不拦,但带了 key 照样认名字)。
 func guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !(strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/compat/")) {
+		if !(strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/async/") || strings.HasPrefix(r.URL.Path, "/compat/")) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -1030,6 +1032,8 @@ func main() {
 	mux.HandleFunc("GET /model", handleVoices)                                           // Fish 官方声音库同款路径(公开,不要密钥)
 	mux.HandleFunc("GET /model/{id}", handleVoiceDetail)
 	mux.HandleFunc("POST /v1/images/generations", logged("media", handleOpenAIImages))
+	mux.HandleFunc("POST /async/v1/images/generations", logged("media", handleAsyncImageCreate)) // 异步透传:同 body,回 202 + group_id
+	mux.HandleFunc("GET /async/v1/images/generations/{group_id}", handleAsyncImageStatus)
 	keyRoutes(mux)
 	adminRoutes(mux)
 

@@ -38,6 +38,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -203,7 +204,8 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			groupID = group.ID
-			if cred.Account != nil { // 记账:每号每天的免费生图额度有限
+			if cred.Account != nil { // 记账:每号每天的免费生图额度有限;顺手记下任务归属,轮询才能问回同一个号
+				setGroupOwner(groupID, cred.Account.Name)
 				store.NoteImageGenerated(cred.Account.Name, in.Count)
 				store.Save()
 			}
@@ -257,8 +259,104 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// groupOwner 一个任务组的归属:上游按用户隔离,拿 A 号的 token 查 B 号的组必然查不到。
+type groupOwner struct {
+	Account string `json:"account"`
+	At      int64  `json:"at"` // unix 秒,用于清理
+}
+
+// groupOwners 记住任务组是哪个账号下的单。store.Pick 是轮询选号,多账号时第二秒就可能问到别的号上,
+// 所以下单时记一笔、查询时默认用同一个号(调用方显式给 X-Account / ?account= 时以调用方为准)。
+// 落盘到 data/media_tasks.json:重启后照常查得到,否则部署一次就把跑着的任务弄丢。
+type groupOwnerStore struct {
+	sync.Mutex
+	loaded bool
+	m      map[string]groupOwner
+}
+
+var groupOwners = &groupOwnerStore{m: map[string]groupOwner{}}
+
+// groupOwnersPath 归属表位置:默认跟账号库同目录,可用 MEDIA_TASKS_FILE 覆盖(测试/多实例)。
+func groupOwnersPath() string {
+	if p := os.Getenv("MEDIA_TASKS_FILE"); p != "" {
+		return p
+	}
+	return filepath.Join(filepath.Dir(store.path), "media_tasks.json")
+}
+
+// loadLocked 首次访问时读盘;文件不存在或损坏都当空表,不能因为一张缓存表起不来。
+func (g *groupOwnerStore) loadLocked() {
+	if g.loaded {
+		return
+	}
+	g.loaded = true
+	if b, err := os.ReadFile(groupOwnersPath()); err == nil {
+		var m map[string]groupOwner
+		if json.Unmarshal(b, &m) == nil && m != nil {
+			g.m = m
+		}
+	}
+	if g.m == nil {
+		g.m = map[string]groupOwner{}
+	}
+	g.pruneLocked()
+}
+
+// pruneLocked 清掉 24 小时前的记录:生图任务活不过几分钟,留一天只为覆盖跨夜排障。
+func (g *groupOwnerStore) pruneLocked() {
+	cut := time.Now().Add(-24 * time.Hour).Unix()
+	for k, v := range g.m {
+		if v.At < cut {
+			delete(g.m, k)
+		}
+	}
+}
+
+func (g *groupOwnerStore) saveLocked() {
+	b, err := json.Marshal(g.m)
+	if err != nil {
+		return
+	}
+	p := groupOwnersPath()
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		logf("保存任务归属表失败: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		logf("保存任务归属表失败: %v", err)
+	}
+}
+
+func setGroupOwner(groupID, account string) {
+	if groupID == "" || account == "" {
+		return
+	}
+	groupOwners.Lock()
+	defer groupOwners.Unlock()
+	groupOwners.loadLocked()
+	groupOwners.pruneLocked() // 每次写入顺手清一遍(表最多几千条,忽略不计)
+	groupOwners.m[groupID] = groupOwner{Account: account, At: time.Now().Unix()}
+	groupOwners.saveLocked()
+}
+
+func groupOwnerOf(groupID string) string {
+	groupOwners.Lock()
+	defer groupOwners.Unlock()
+	groupOwners.loadLocked()
+	return groupOwners.m[groupID].Account
+}
+
 // handleWebMediaStatus GET /api/web/media/{group_id}:查任务状态/结果。
 func handleWebMediaStatus(w http.ResponseWriter, r *http.Request) {
+	gid := r.PathValue("group_id")
+	// 轮询固定回下单的账号;显式指定账号时不覆盖
+	if r.Header.Get("X-Account") == "" && r.URL.Query().Get("account") == "" {
+		if owner := groupOwnerOf(gid); owner != "" {
+			r = r.Clone(r.Context())
+			r.Header.Set("X-Account", owner)
+		}
+	}
 	cred, err := resolveWebCred(r)
 	if err != nil {
 		fail(w, 401, err.Error())
@@ -271,7 +369,7 @@ func handleWebMediaStatus(w http.ResponseWriter, r *http.Request) {
 	if wait > 5*time.Minute {
 		wait = 5 * time.Minute
 	}
-	writeJSON(w, 200, pollMediaGroup(r.Context(), cred, r.PathValue("group_id"), wait))
+	writeJSON(w, 200, pollMediaGroup(r.Context(), cred, gid, wait))
 }
 
 // pollMediaGroup 轮询任务组到完成或超时;返回上游最终 JSON。
@@ -492,24 +590,22 @@ type fishImageOpts struct {
 	Params      map[string]any `json:"params"`       // 其他计价档位参数,原样带上
 }
 
-// handleOpenAIImages POST /v1/images/generations:OpenAI 格式的文生图。内部走 /api/web/media 同一套
-// (计价 → 下单 → 等结果),再换成 OpenAI 的 {created, data:[{url} | {b64_json}]}。
-// model 是 Fish 的图像模型(fish- 前缀可带可不带);url 是本服务 15 分钟有效的签名下载链接。
-func handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Model          string        `json:"model"`
-		Prompt         string        `json:"prompt"`
-		N              int           `json:"n"`
-		Size           string        `json:"size"`
-		Quality        string        `json:"quality"`
-		ResponseFormat string        `json:"response_format"`
-		ExtraFields    fishImageOpts `json:"extra_fields"`
-		fishImageOpts
-	}
-	if err := readJSON(r, &in); err != nil {
-		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
-		return
-	}
+// openAIImageRequest 是 POST /v1/images/generations 的请求体。
+// 异步入口 /async/v1/images/generations 用同一份 —— 调用方只改 URL 就能从「等出图」换成「拿任务号」。
+type openAIImageRequest struct {
+	Model          string        `json:"model"`
+	Prompt         string        `json:"prompt"`
+	N              int           `json:"n"`
+	Size           string        `json:"size"`
+	Quality        string        `json:"quality"`
+	ResponseFormat string        `json:"response_format"`
+	ExtraFields    fishImageOpts `json:"extra_fields"`
+	fishImageOpts
+}
+
+// nativeBody 把请求折成 /api/web/media 的原生 body。wait 由入口自己定:
+// 同步 240 秒等到出图,异步 0(只下单)。
+func (in openAIImageRequest) nativeBody(wait int) []byte {
 	imageSize := "1K"
 	if in.Quality == "high" || in.Quality == "hd" {
 		imageSize = "2K"
@@ -522,8 +618,21 @@ func handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	maps.Copy(params, in.ExtraFields.Params)
 	body, _ := json.Marshal(map[string]any{
 		"model": strings.TrimPrefix(cmp.Or(in.Model, "nano-banana"), "fish-"), "variant": "t2i", "mode": "image",
-		"count": max(in.N, 1), "params": params, "prompt": in.Prompt, "wait": 240,
+		"count": max(in.N, 1), "params": params, "prompt": in.Prompt, "wait": wait,
 	})
+	return body
+}
+
+// handleOpenAIImages POST /v1/images/generations:OpenAI 格式的文生图。内部走 /api/web/media 同一套
+// (计价 → 下单 → 等结果),再换成 OpenAI 的 {created, data:[{url} | {b64_json}]}。
+// model 是 Fish 的图像模型(fish- 前缀可带可不带);url 是本服务 15 分钟有效的签名下载链接。
+func handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
+	var in openAIImageRequest
+	if err := readJSON(r, &in); err != nil {
+		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	body := in.nativeBody(240)
 	// 借 handleWebMediaGenerate 走完整流程(选账号、错误格式、请求记录都一样),结果录下来再换格式
 	rec := httptest.NewRecorder()
 	inner := r.Clone(r.Context())
@@ -581,6 +690,51 @@ func handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	default:
 		fail(w, 504, "等了 4 分钟还没出图,任务号 "+out.GroupID+",可以用 GET /api/web/media/任务号 再查")
 	}
+}
+
+// handleAsyncImageCreate POST /async/v1/images/generations:同步接口的异步透传。
+//
+// 请求体与 /v1/images/generations 完全一致(连 extra_fields / params 都一样),差别只有两处:
+// 内部固定 wait=0 只下单,以及回 202 + 原生任务视图(group_id / status / credits_charged / poll)。
+// 这里刻意不做 OpenAI 式 task_id 投影:上游本来就是异步任务,形状原样转给调用方最省事,
+// 也不会因为多一层状态词表而与真实状态对不上。
+func handleAsyncImageCreate(w http.ResponseWriter, r *http.Request) {
+	var in openAIImageRequest
+	if err := readJSON(r, &in); err != nil {
+		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	// 异步结果要被反复轮询,只交付 URL;b64 无法兑现,零成本拒单比默默忽略诚实
+	if in.ResponseFormat == "b64_json" {
+		fail(w, 400, "异步入口只交付 URL(没有 b64_json):去掉 response_format,或改用同步的 /v1/images/generations")
+		return
+	}
+	rec := httptest.NewRecorder()
+	inner := r.Clone(r.Context())
+	inner.Body = io.NopCloser(bytes.NewReader(in.nativeBody(0)))
+	handleWebMediaGenerate(rec, inner) // 选账号、计价、下单、错误映射全复用
+	if rec.Code != http.StatusOK {
+		w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+		return
+	}
+	var view map[string]any
+	if json.Unmarshal(rec.Body.Bytes(), &view) != nil {
+		fail(w, 502, "下单响应解析失败: "+rec.Body.String())
+		return
+	}
+	if id, _ := view["group_id"].(string); id != "" {
+		view["poll"] = "/async/v1/images/generations/" + url.PathEscape(id)
+	}
+	writeJSON(w, http.StatusAccepted, view)
+}
+
+// handleAsyncImageStatus GET /async/v1/images/generations/{group_id}:查任务。
+// 与 GET /api/web/media/{group_id} 同一条实现(默认 5 秒长轮询,?wait=秒 覆盖,上限 5 分钟);
+// 账号由下单时记下的归属决定,见 groupOwnerOf。
+func handleAsyncImageStatus(w http.ResponseWriter, r *http.Request) {
+	handleWebMediaStatus(w, r)
 }
 
 // aspectOf 把 OpenAI 的 size(如 1792x1024)换成最接近的常用比例;没给或认不出就 1:1。

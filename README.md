@@ -10,6 +10,7 @@ fish2api 是一个用 Docker 部署的 Fish Audio 网关。它把 [fish.audio](h
 - 两级密钥：`ACCESS_KEY` 是管理员密钥，什么都能做；面板发的使用者 key（`sk-fish-…`）只能合成和查询，有名字、能停用
 - 网页合成：`POST /api/web/tts`，扣订阅套餐 credits；网页要求的 reCAPTCHA Enterprise 由容器里的无头 Chromium 自动取，不用人管
 - OpenAI 兼容：`/v1/audio/speech`（语音）、`/v1/images/generations`（文生图）、`/v1/models`
+- 异步生图：`POST /async/v1/images/generations`（同 body，回 202 + 任务号）、`GET /async/v1/images/generations/{group_id}`（轮询），形状是原生任务的透传，不做二次包装
 - Fish 官方接口同款：`/compat/v1/audio/speech`、`/model`，原来直连 `api.fish.audio` 的插件换个地址和 key 就能用；允许浏览器跨域调用
 - 图像/视频：`POST /api/web/media`，封装网页「图像与视频」工具；视频要 plus 套餐
 - 官方 API 模式：`POST /api/tts`，用 Fish 官方 API key，扣 API 积分
@@ -286,6 +287,31 @@ POST /v1/images/generations
 `url` 是本服务的签名下载链接，15 分钟内不用密钥就能打开；`b64_json` 直接给图片内容。
 
 出错时：还没下单的错误原样返回（比如 `429 FREE_IMAGE_DAILY_LIMIT_REACHED` 今天额度用完）；已经下单扣了额度之后，生成失败回 `400`、超时或取不到图回 `504`——这两个状态 new-api 默认不重试，免得重复下单扣费。
+
+### 异步生图（透传原生任务）
+
+```text
+POST /async/v1/images/generations
+```
+
+请求体与 `/v1/images/generations` **完全一样**（含 `extra_fields` / `params`），只是不等出图：内部以 `wait=0` 下单，立刻回 `202` 和原生任务视图。
+
+```json
+{"group_id": "8f3c…", "status": "generating", "credits_charged": 8,
+ "poll": "/async/v1/images/generations/8f3c…"}
+```
+
+查任务：
+
+```text
+GET /async/v1/images/generations/{group_id}?wait=30
+```
+
+- `wait` 不填默认长轮询 5 秒，最大 300 秒；它只是「这次最多等多久」，不是任务超时。
+- 出图后 `result.results[i].mediaItem` 里有 `url`（Fish 原地址，要登录态）和 `sigUrl`（本服务的签名代理地址，15 分钟有效）；`results[i].status` 为 `done` / `failed`。
+- **只交付 URL，没有 `b64_json`**：异步结果要被反复轮询，塞字节没有意义。`response_format: "b64_json"` 在这条路径上直接 400（下单前拒绝，不扣额度）；要 b64 请用同步接口。
+- 任务归属会落到 `data/media_tasks.json`（24 小时自动清理）：多账号轮询不会把查询打到别的号上，服务重启也不丢；显式带 `X-Account: 账号名` 时以调用方为准。
+- 形状是原生透传（`group_id`，不是 OpenAI 的 `task_id`），没有额外的状态词表：客户端按 `status` / `results[i].status` 自己判终态。
 
 ### 原生图像 / 视频接口
 
