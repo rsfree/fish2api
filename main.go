@@ -1002,6 +1002,7 @@ func main() {
 	mux.HandleFunc("GET /api/accounts", handleAccountList)
 	mux.HandleFunc("POST /api/accounts", handleAccountAdd)
 	mux.HandleFunc("POST /api/accounts/{name}/login", handleAccountLogin)
+	mux.HandleFunc("GET /api/accounts/{name}/remote/ws", handleRemoteLogin) // 远程浏览器登录(画面推送 + 输入回传)
 	mux.HandleFunc("PATCH /api/accounts/{name}", handleAccountPatch)
 	mux.HandleFunc("PUT /api/accounts/{name}/token", handleAccountToken)
 	mux.HandleFunc("DELETE /api/accounts/{name}", handleAccountDelete)

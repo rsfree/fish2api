@@ -13,7 +13,8 @@ fish2api 是一个用 Docker 部署的 Fish Audio 网关。它把 [fish.audio](h
 - Fish 官方接口同款：`/compat/v1/audio/speech`、`/model`，原来直连 `api.fish.audio` 的插件换个地址和 key 就能用；允许浏览器跨域调用
 - 图像/视频：`POST /api/web/media`，封装网页「图像与视频」工具；视频要 plus 套餐
 - 官方 API 模式：`POST /api/tts`，用 Fish 官方 API key，扣 API 积分
-- 多账号：可用账号间轮询；被上游限流或报错的账号冷却一段时间；额度用完的账号自动跳过、余额恢复后放回；每 10 分钟向上游验证 token，失效的提前踢掉；邮箱密码 / GitHub / Google 登录的账号都能自动续期（密码登录在无头 Chromium 里完成）
+- 多账号：可用账号间轮询；被上游限流或报错的账号冷却一段时间；额度用完的账号自动跳过、余额恢复后放回；每 10 分钟向上游验证 token，失效的提前踢掉；邮箱密码 / GitHub / Google 登录的账号都能自动续期（密码登录在无头 Chrome 里完成）
+- 远程登录：面板里点「远程登录」，登录页实时投到浏览器画布上，人在画面里直接输账号密码 / 过验证码，成功后自动抓 token 保存（密码自动登录被风控拦时的兜底）
 - 结果缓存：同文字 + 同声音 + 同参数直接回放，不扣额度、秒回
 - 请求记录：每次合成谁调的、用了哪个账号、成没成功、花了多久，都能在面板查和汇总；缓存里还在的音频能回放
 - 在线设置：缓存、冷却、验证间隔、人机验证等，在面板改完保存马上生效
@@ -111,6 +112,7 @@ curl -X POST https://tts.example.com/api/web/tts \
 
 - 网页 token 是不透明的会话串（UUID），没有过期时间，只能靠向上游 `/user/self` 验证（401 = 失效）。服务每 10 分钟验证一次，失效的会被标成 `login_failed`、不再参与轮询，拿到新 token 后恢复。
 - 合成时上游回 401：设了续期方式的账号会先重新登录、再重放这次请求；不行就丢掉这个 token（存盘），这次请求返回 401，下一次请求换别的账号。
+- **远程登录（兜底）**：「账号」页点「远程登录」，登录页会实时投到画面上，直接在里面输账号密码 / 过验证码即可；服务端在浏览器上下文里等 token 出现就保存。适合密码自动登录被风控拦、或账号要过二次验证的情况。
 - **自动续期**：token 失效后按账号的「续期方式」重新登录。
   - **邮箱密码**（`provider` 留空、填了密码）：无头 Chromium 按真人节奏填表并提交，服务器上也能用，不需要显示器，也不需要先拷配置目录。
   - **GitHub / Google**（`provider` 设成 github / google）：服务用无头浏览器重走一遍 OAuth。服务器上没法弹窗，要先在电脑上用这个账号登录一次，把配置目录 `browser-profile/<账号名>` 拷到服务器的 `/data/browser-profile/` 下；里面的登录态一般能撑几个月。
@@ -347,6 +349,7 @@ curl https://new-api.example.com/v1/audio/speech \
 | GET | `/health` | 状态、账号数、使用者 key 数、是否要密钥（不用密钥） |
 | GET / POST | `/api/accounts` | 账号列表 / 添加账号（`name`、`email`、`token`、`provider`） |
 | PUT | `/api/accounts/{name}/token` | 写入新 token（`{"token": "…"}`），账号不存在就新建；上游不认的 token 直接 400 |
+| GET(WS) | `/api/accounts/{name}/remote/ws?key=…` | 远程浏览器登录：服务端推 JPEG 画面帧，客户端回鼠标/键盘事件；拿到 token 后推送 `{"t":"token"}`。同一时间只允许一个会话，单次 10 分钟 |
 | PATCH | `/api/accounts/{name}` | 改续期方式 `{"provider": "github" / "google" / ""}` |
 | DELETE | `/api/accounts/{name}` | 删除账号 |
 | GET | `/api/web/credit?account=` | 账号的两个钱包余额（订阅套餐、API 积分） |

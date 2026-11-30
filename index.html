@@ -414,6 +414,13 @@ tr.click{cursor:pointer}
   <div class="hint" id="tState" style="margin-top:10px"></div>
 </dialog>
 
+<dialog id="dlgRemote" style="max-width:1000px;width:96vw">
+  <h3>远程登录 <span id="remoteWho" class="hint" style="font-weight:400"></span></h3>
+  <p class="hint" style="margin:0 0 6px">画面里直接操作:输入邮箱密码、过验证码。登录成功后会自动抓取 token 并保存,窗口随之关闭。</p>
+  <canvas id="remoteCanvas" width="1280" height="800" tabindex="0"
+    style="width:100%;max-height:66vh;background:#111;border:1px solid var(--line);border-radius:8px;outline:none;cursor:crosshair"></canvas>
+  <div class="dlg-btns"><span id="remoteState" class="hint" style="margin-right:auto"></span><button id="remoteClose">关闭</button></div>
+</dialog>
 <dialog id="dlgKey">
   <h3>访问密钥</h3>
   <p class="hint" style="margin:0 0 4px">这台服务设置了 ACCESS_KEY,输入后保存在本浏览器。</p>
@@ -550,6 +557,7 @@ function renderAccounts(){
       btns+='<select class="sm" data-act="provider" title="自动续期方式:token 失效时程序怎么重新登录"><option value=""'+sel('')+'>续期:密码</option><option value="github"'+sel('github')+'>续期:GitHub</option><option value="google"'+sel('google')+'>续期:Google</option></select> ';
       if(a.has_password||a.provider) btns+='<button class="sm" data-act="auto">自动续期</button> ';
       if(health.browser_login) btns+='<button class="sm" data-act="interactive">弹窗登录</button> ';
+      btns+='<button class="sm" data-act="remote">远程登录</button> ';
     }
     btns+='<button class="sm" data-act="token">更新 token</button> <button class="sm danger" data-act="del">删除</button>';
     return '<tr data-name="'+esc(a.name)+'"><td><b>'+esc(a.name)+'</b></td><td>'+esc(a.email)+'</td>'+
@@ -579,7 +587,7 @@ function fmtCredit(p){
 $('accTable').onclick=function(e){
   var b=e.target.closest('button[data-act]'); if(!b) return;
   var name=b.closest('tr').dataset.name, act=b.dataset.act;
-  if(act==='del') delAccount(name); else if(act==='token') openToken(name); else loginAccount(name,act==='interactive');
+  if(act==='del') delAccount(name); else if(act==='token') openToken(name); else if(act==='remote') openRemote(name); else loginAccount(name,act==='interactive');
 };
 $('accTable').onchange=function(e){
   var s=e.target.closest('select[data-act=provider]'); if(!s) return;
@@ -597,6 +605,78 @@ function loginAccount(name,interactive){
     .catch(function(e){toast('✗ '+e.message)})
     .then(function(){busy=false;loadAll()});
 }
+
+// ---------------------------------------------------------------- 远程浏览器登录
+var remoteWS=null;
+function remoteSend(o){ if(remoteWS && remoteWS.readyState===1) remoteWS.send(JSON.stringify(o)); }
+function remoteMods(ev){ return (ev.altKey?1:0)|(ev.ctrlKey?2:0)|(ev.metaKey?4:0)|(ev.shiftKey?8:0); }
+function remoteVK(ev){
+  if(ev.key.length===1) return ev.key.toUpperCase().charCodeAt(0);
+  var m={Enter:13,Backspace:8,Tab:9,Escape:27,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,Delete:46,Home:36,End:35,Shift:16,Control:17,Alt:18,Meta:91};
+  return m[ev.key]||0;
+}
+function closeRemote(){
+  if(remoteWS){ try{remoteWS.close()}catch(e){} remoteWS=null }
+  if($('dlgRemote').open) $('dlgRemote').close();
+}
+function openRemote(name){
+  $('remoteWho').textContent=name; $('remoteState').textContent='连接中…';
+  if(!$('dlgRemote').open) $('dlgRemote').showModal();
+  var canvas=$('remoteCanvas'), ctx=canvas.getContext('2d');
+  canvas.width=1280; canvas.height=800;
+  ctx.fillStyle='#111'; ctx.fillRect(0,0,canvas.width,canvas.height);
+  var url=BASE.replace(/^http/,'ws')+'/api/accounts/'+encodeURIComponent(name)+'/remote/ws?key='+encodeURIComponent(LS.get('fish_key',''));
+  var ws=new WebSocket(url); ws.binaryType='arraybuffer'; remoteWS=ws;
+  ws.onopen=function(){ $('remoteState').textContent='已连接:在画面里操作即可'; canvas.focus(); };
+  ws.onerror=function(){ $('remoteState').textContent='连接失败(检查 ACCESS_KEY 是否正确)'; };
+  ws.onclose=function(){ if($('dlgRemote').open && $('remoteState').textContent.indexOf('✓')<0) $('remoteState').textContent='连接已断开'; };
+  ws.onmessage=function(ev){
+    if(typeof ev.data==='string'){
+      var m=null; try{m=JSON.parse(ev.data)}catch(e){}
+      if(!m) return;
+      if(m.t==='token'){
+        $('remoteState').textContent='✓ 登录成功,token 已保存';
+        toast('✓ '+name+' 远程登录成功');
+        setTimeout(function(){ closeRemote(); delete balances[name]; loadAll(); }, 900);
+      }else if(m.t==='error'){ $('remoteState').textContent='✗ '+m.message; }
+      return;
+    }
+    createImageBitmap(new Blob([ev.data],{type:'image/jpeg'})).then(function(bmp){
+      if(canvas.width!==bmp.width){ canvas.width=bmp.width; canvas.height=bmp.height; }
+      ctx.drawImage(bmp,0,0);
+      if(bmp.close) bmp.close();
+    }).catch(function(){});
+  };
+  function pos(ev){
+    var r=canvas.getBoundingClientRect();
+    return {x:(ev.clientX-r.left)*canvas.width/r.width, y:(ev.clientY-r.top)*canvas.height/r.height};
+  }
+  canvas.onmousemove=function(ev){ var p=pos(ev); remoteSend({t:'m',a:'move',x:p.x,y:p.y}) };
+  canvas.onmousedown=function(ev){ ev.preventDefault(); canvas.focus(); var p=pos(ev);
+    remoteSend({t:'m',a:'down',x:p.x,y:p.y,b:ev.button===2?'right':'left'}) };
+  canvas.onmouseup=function(ev){ var p=pos(ev);
+    remoteSend({t:'m',a:'up',x:p.x,y:p.y,b:ev.button===2?'right':'left'}) };
+  canvas.oncontextmenu=function(ev){ ev.preventDefault() };
+  canvas.onwheel=function(ev){ ev.preventDefault(); var p=pos(ev);
+    remoteSend({t:'w',x:p.x,y:p.y,dy:ev.deltaY}) };
+  canvas.onkeydown=function(ev){
+    ev.preventDefault();
+    var text=(ev.key.length===1 && !ev.ctrlKey && !ev.metaKey)?ev.key:'';
+    remoteSend({t:'k',a:'down',key:ev.key,code:ev.code,text:text,vk:remoteVK(ev),mods:remoteMods(ev)});
+  };
+  canvas.onkeyup=function(ev){
+    ev.preventDefault();
+    remoteSend({t:'k',a:'up',key:ev.key,code:ev.code,vk:remoteVK(ev),mods:remoteMods(ev)});
+  };
+  canvas.addEventListener('paste',function(ev){
+    ev.preventDefault();
+    var t=(ev.clipboardData||window.clipboardData).getData('text');
+    if(t) remoteSend({t:'text',text:t});
+  });
+}
+$('remoteClose').onclick=closeRemote;
+$('dlgRemote').addEventListener('close',function(){ if(remoteWS){ try{remoteWS.close()}catch(e){} remoteWS=null } });
+
 function delAccount(name){
   if(!confirm('确定删除账号「'+name+'」?')) return;
   apiJSON('/api/accounts/'+encodeURIComponent(name),{method:'DELETE'}).then(loadAll).catch(function(e){toast('✗ '+e.message)});
