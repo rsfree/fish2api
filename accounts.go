@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"slices"
 	"strconv"
@@ -22,6 +23,15 @@ import (
 	"sync"
 	"time"
 )
+
+// 账号粘性:同一个调用方固定用同一个号多久。太短等于每请求换号,太长则故障切换慢。
+const stickyTTL = 10 * time.Minute
+
+// stickyPick 一个调用方当前绑定的账号;只在内存里,重启后重新分布。
+type stickyPick struct {
+	name  string
+	until time.Time
+}
 
 // ---------------------------------------------------------------- 环境配置
 
@@ -96,7 +106,10 @@ type Account struct {
 	ImageUsed     int       `json:"image_used,omitempty"` // 当天已下单的图片张数;非会员号 fish 免费档每天 3 张
 	lastAttempt   time.Time // 上次自动登录失败的时间,用于退避
 	cooldownUntil time.Time // 上游 429/5xx 后的冷却截止,轮询期间跳过它
+	failStreak    int       // 连续被上游 429/5xx 的次数,决定指数退避档位;一次成功就清零
 	creditProbe   time.Time // 上次去看它余额有没有恢复的时间
+	loginHour     int64     // 自动重登计数的自然小时(unix/3600);跨小时归零
+	loginCount    int       // 本小时已尝试的自动重登次数,防止登录接口被反复打
 }
 
 // WebCred 一次请求用的网页凭证快照;Account 非 nil 表示来自账号库(上游 401 时可重登)。
@@ -114,11 +127,12 @@ type AccountStore struct {
 	loginMu  sync.Mutex // 同一时间只开一个登录浏览器
 	path     string
 	rr       int
-	Accounts []*Account `json:"accounts"`
+	sticky   map[string]stickyPick // 调用方 → 当前账号(见 stickyTTL)
+	Accounts []*Account            `json:"accounts"`
 }
 
 func NewAccountStore() *AccountStore {
-	s := &AccountStore{path: cmp.Or(os.Getenv("ACCOUNTS_FILE"), "accounts.json")}
+	s := &AccountStore{path: cmp.Or(os.Getenv("ACCOUNTS_FILE"), "accounts.json"), sticky: map[string]stickyPick{}}
 	if b, err := os.ReadFile(s.path); err == nil {
 		_ = json.Unmarshal(b, s)
 	}
@@ -211,6 +225,7 @@ func (s *AccountStore) Remove(name string) bool {
 	defer s.mu.Unlock()
 	before := len(s.Accounts)
 	s.Accounts = slices.DeleteFunc(s.Accounts, func(a *Account) bool { return a.Name == name })
+	s.dropStickyLocked(name)
 	return len(s.Accounts) < before
 }
 
@@ -232,6 +247,7 @@ func (s *AccountStore) Invalidate(name, reason string) {
 	if a := s.find(name); a != nil {
 		a.Token, a.Exp, a.Status, a.LastError = "", 0, "login_failed", reason
 	}
+	s.dropStickyLocked(name)
 }
 
 // imageDailyLimit 每个号每天能出的图数。fish 免费档(非会员)是 3 张/天,会员更高;
@@ -280,12 +296,48 @@ func (s *AccountStore) MarkImageExhausted(name string) {
 	a.ImageDay, a.ImageUsed = time.Now().Format("2006-01-02"), imageDailyLimit()
 }
 
-// Cooldown 给账号加一段冷却,期间轮询跳过它(上游 429/5xx 时用);用 X-Account 指定名字的请求不受影响。
-func (s *AccountStore) Cooldown(name string, d time.Duration) {
+// Penalize 上游 429/5xx 后给账号加冷却:以 ACCOUNT_COOLDOWN_SECONDS 为基数,连续 429 按 2 倍指数退避
+// (30s → 60s → 120s …,封顶约 1 小时),叠加 ±20% 抖动;上游给了 Retry-After 就至少等那么久。
+// 5xx 不升级档位(那是上游故障,不是这个账号被限流),只按当前档位冷却。
+// 同时解除所有绑定到这个号的调用方,下次请求自然会换号。返回实际冷却时长。
+func (s *AccountStore) Penalize(name string, upstream time.Duration, escalate bool) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return 0
+	}
+	if escalate && a.failStreak < 6 {
+		a.failStreak++
+	}
+	d := accountCooldown()
+	for i := 1; i < a.failStreak; i++ {
+		d *= 2
+		if d >= time.Hour {
+			d = time.Hour
+			break
+		}
+	}
+	// 抖动只加在本地退避上;上游给的 Retry-After 是下限,不能被抖短。
+	d = jitterDuration(d, 20)
+	if upstream > d {
+		d = upstream
+	}
+	if d > 24*time.Hour { // 兜底,防止异常的超长 Retry-After 把账号停死
+		d = 24 * time.Hour
+	}
+	a.cooldownUntil = time.Now().Add(d)
+	s.dropStickyLocked(name)
+	return d
+}
+
+// Success 一次成功就把退避档位和冷却清零:账号确实能用,不该继续被轮询跳过。
+func (s *AccountStore) Success(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if a := s.find(name); a != nil {
-		a.cooldownUntil = time.Now().Add(d)
+		a.failStreak = 0
+		a.cooldownUntil = time.Time{}
 	}
 }
 
@@ -295,6 +347,7 @@ func (s *AccountStore) SetCreditOut(name string, bal float64) {
 	if a := s.find(name); a != nil {
 		a.CreditOut, a.creditProbe = &bal, time.Now()
 	}
+	s.dropStickyLocked(name)
 	s.mu.Unlock()
 	s.Save()
 }
@@ -342,16 +395,45 @@ func (s *AccountStore) usable(a *Account) bool {
 // Pick 选择账号:指定名字 > 可用账号轮询;spend=true(合成这种花套餐额度的请求)时轮询跳过额度用完的。
 // 返回的是快照,可在锁外使用。
 func (s *AccountStore) Pick(name string, spend bool) (*WebCred, error) {
-	return s.pick(name, spend, false)
+	return s.pick("", name, spend, false)
 }
 
 // PickImage 给生图用:在 Pick 基础上再跳过「今天免费额度用完」的号。
 // 显式指定 name 时不拦(可能是会员号,额度口径不同,交给上游判)。
 func (s *AccountStore) PickImage(name string) (*WebCred, error) {
-	return s.pick(name, true, true)
+	return s.pick("", name, true, true)
 }
 
-func (s *AccountStore) pick(name string, spend, image bool) (*WebCred, error) {
+// PickFor 带调用方粘性:同一个 affinity 在 stickyTTL 内固定用同一个号,
+// 只有它不可用/在冷却/被换掉时才重新分配。affinity 为空时退化成纯轮询。
+func (s *AccountStore) PickFor(affinity, name string, spend, image bool) (*WebCred, error) {
+	return s.pick(affinity, name, spend, image)
+}
+
+// coolingError 所有账号都在冷却:告诉调用方最早什么时候能恢复,而不是硬挑一个继续打。
+type coolingError struct{ retryAfter time.Duration }
+
+func (e *coolingError) Error() string {
+	if e.retryAfter <= 0 {
+		return "所有账号都在冷却,稍后再试"
+	}
+	return fmt.Sprintf("所有账号都在冷却,约 %s 后恢复", e.retryAfter.Round(time.Second))
+}
+
+func findAccount(pool []*Account, name string) *Account {
+	for _, a := range pool {
+		if a.Name == name {
+			return a
+		}
+	}
+	return nil
+}
+
+func (s *AccountStore) credOf(a *Account) *WebCred {
+	return &WebCred{Token: a.Token, UserID: a.UserID, TeamID: a.TeamID, WorkspaceID: a.WorkspaceID, Account: a}
+}
+
+func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var a *Account
@@ -362,32 +444,73 @@ func (s *AccountStore) pick(name string, spend, image bool) (*WebCred, error) {
 		if a.Token == "" {
 			return nil, fmt.Errorf("账号 %s 还没有 token,先登录或粘贴一个", name)
 		}
-	} else {
-		var pool, cooling []*Account
-		now := time.Now()
-		for _, x := range s.Accounts {
-			if !s.usable(x) || (spend && x.CreditOut != nil) {
-				continue
-			}
-			if image && x.imageLeft() <= 0 { // 今天 3 张已经用完,留给 TTS 和其他号
-				continue
-			}
-			if now.Before(x.cooldownUntil) {
-				cooling = append(cooling, x)
-			} else {
-				pool = append(pool, x)
-			}
-		}
-		if len(pool) == 0 { // 都在冷却就还是从冷却里挑,总比直接失败强
-			pool = cooling
-		}
-		if len(pool) == 0 {
-			return nil, errors.New("没有可用账号:用 X-Account 指定账号、X-Fish-Web-Token 直接给 token,或先添加账号并登录")
-		}
-		s.rr++
-		a = pool[s.rr%len(pool)]
+		return s.credOf(a), nil
 	}
-	return &WebCred{Token: a.Token, UserID: a.UserID, TeamID: a.TeamID, WorkspaceID: a.WorkspaceID, Account: a}, nil
+
+	var pool, cooling []*Account
+	now := time.Now()
+	for _, x := range s.Accounts {
+		if !s.usable(x) || (spend && x.CreditOut != nil) {
+			continue
+		}
+		if image && x.imageLeft() <= 0 { // 今天 3 张已经用完,留给 TTS 和其他号
+			continue
+		}
+		if now.Before(x.cooldownUntil) {
+			cooling = append(cooling, x)
+		} else {
+			pool = append(pool, x)
+		}
+	}
+	if len(pool) == 0 {
+		if len(cooling) > 0 {
+			// 都在冷却就硬挑一个等于冷却形同虚设,还会继续打刚被拒的号;让调用方按 Retry-After 退避。
+			earliest := cooling[0].cooldownUntil
+			for _, x := range cooling[1:] {
+				if x.cooldownUntil.Before(earliest) {
+					earliest = x.cooldownUntil
+				}
+			}
+			return nil, &coolingError{retryAfter: time.Until(earliest)}
+		}
+		return nil, errors.New("没有可用账号:用 X-Account 指定账号、X-Fish-Web-Token 直接给 token,或先添加账号并登录")
+	}
+
+	// 账号粘性:同一个调用方沿用上次的号,避免"每请求换号"这种非真人模式。
+	// TTL 是绝对的(命中不续期),到点就重新轮询,免得多账号里只有一个长期干活。
+	if affinity != "" {
+		if v, ok := s.sticky[affinity]; ok && now.Before(v.until) {
+			if a = findAccount(pool, v.name); a != nil {
+				return s.credOf(a), nil
+			}
+		}
+	}
+
+	s.rr++
+	a = pool[s.rr%len(pool)]
+	if affinity != "" {
+		if s.sticky == nil {
+			s.sticky = map[string]stickyPick{}
+		}
+		if len(s.sticky) >= 1024 { // 顺手清掉过期的,防止长期运行无限增长
+			for k, v := range s.sticky {
+				if now.After(v.until) {
+					delete(s.sticky, k)
+				}
+			}
+		}
+		s.sticky[affinity] = stickyPick{name: a.Name, until: now.Add(stickyTTL)}
+	}
+	return s.credOf(a), nil
+}
+
+// dropStickyLocked 把绑定到某个账号的调用方全部解绑(需持锁);账号被冷却/失效/删除时用。
+func (s *AccountStore) dropStickyLocked(name string) {
+	for k, v := range s.sticky {
+		if v.name == name {
+			delete(s.sticky, k)
+		}
+	}
 }
 
 // Stats 账号总数与可用数。
@@ -507,6 +630,13 @@ func (s *AccountStore) Login(name string, interactive bool) (string, error) {
 	case !interactive && acc.Password == "" && acc.Provider == "":
 		err = errors.New("没有密码也没设续期方式,无法自动登录,请改用弹窗登录")
 	default:
+		// 自动重登是风控评分最严的动作,不能因为 token 反复被拒就无限重试:
+		// 每号每小时最多 3 次,失败后还要过 retryGap 才再排队(见 due)。
+		// interactive(面板里人点「远程登录」)不受这个上限约束。
+		if !interactive && !s.noteLoginAttempt(acc.Name) {
+			err = errors.New("本小时自动重登次数已达上限(3 次),先停一会儿;确认账号/密码/代理没问题后再试")
+			break
+		}
 		s.loginMu.Lock()
 		token, err = loginViaBrowser(acc, interactive)
 		s.loginMu.Unlock()
@@ -541,13 +671,47 @@ func (s *AccountStore) due() []string {
 	return names
 }
 
+// noteLoginAttempt 记一次自动重登;超过每小时上限返回 false(需自行持有 s.mu 之外的调用点)。
+func (s *AccountStore) noteLoginAttempt(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return false
+	}
+	hour := time.Now().Unix() / 3600
+	if a.loginHour != hour {
+		a.loginHour, a.loginCount = hour, 0
+	}
+	if a.loginCount >= 3 {
+		return false
+	}
+	a.loginCount++
+	return true
+}
+
+// stableJitter 由名字派生一个稳定的偏移量,用来错开各账号的巡检时间;
+// 用哈希而不是随机数,是为了让同一个号每次偏移一致,不会因为反复随机而迟迟轮不到。
+func stableJitter(name string, span int64) int64 {
+	if span <= 0 {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return int64(h.Sum32() % uint32(span))
+}
+
 // staleChecks 有 token 但太久没向上游验证过的账号。
 func (s *AccountStore) staleChecks() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var names []string
+	now := time.Now().Unix()
 	for _, a := range s.Accounts {
-		if a.Token != "" && float64(time.Now().Unix())-a.LastCheck >= float64(verifyEvery()) {
+		every := int64(verifyEvery())
+		// 每个号错开最多 1/6 个周期:避免每 10 分钟同一秒齐刷刷打一波 /user/self。
+		every += stableJitter(a.Name, max(every/6, 1))
+		if a.Token != "" && float64(now)-a.LastCheck >= float64(every) {
 			names = append(names, a.Name)
 		}
 	}
@@ -557,6 +721,11 @@ func (s *AccountStore) staleChecks() []string {
 // RefreshLoop 后台协程:定期验证 token 是否还有效,失效/缺失的账号能自动登录的就重登。
 func (s *AccountStore) RefreshLoop() {
 	for range time.Tick(time.Duration(checkInterval) * time.Second) {
+		if d := egressBlocked(); d > 0 {
+			// 出口正在被 Cloudflare 挑战,验证和重登也走同一个出口,先停一轮,别把风控升级成封禁。
+			logf("上游风控暂停中(还剩 %s),本轮跳过 token 验证与自动重登", d.Round(time.Second))
+			continue
+		}
 		for _, name := range s.staleChecks() {
 			if _, err := s.Verify(name); err != nil {
 				logf("账号 %s 的 token 验证: %v", name, err)

@@ -89,6 +89,10 @@ func mediaPrice(ctx context.Context, cred *WebCred, body mediaPriceBody) (int, [
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if looksLikeChallenge(resp.StatusCode, resp.Header, b) {
+		d := blockEgress(egressPause())
+		return 0, nil, fmt.Errorf("%w(已暂停 %s)", errEgressBlocked, d.Round(time.Second))
+	}
 	return resp.StatusCode, b, nil
 }
 
@@ -132,6 +136,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 
 	var groupID string
 	var cred *WebCred
+	var pickErr error
 	var price struct {
 		Credits        int    `json:"credits"`
 		PricingVersion string `json:"pricingVersion"`
@@ -141,23 +146,35 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		cred, err = resolveWebCredImage(r)
 		if err != nil {
 			if attempt == 0 { // 一个可用号都没有:沿用合成路径的 401 语义
-				fail(w, 401, err.Error())
+				failCredErr(w, err)
 				return
 			}
-			break // 换号时没有余量了,统一走下面的 429
+			pickErr = err
+			break // 换号时没有余量了,统一走下面的冷却/额度提示
 		}
+
+		// 计价 + 下单算一次上游动作,整段过账号闸门:同一账号不并发,两次之间留间隔 + 抖动。
+		release, gerr := gates.forKey(gateKey(cred)).acquire(ctx)
+		if gerr != nil {
+			failCredErr(w, gerr)
+			return
+		}
+		releaseOnce := sync.OnceFunc(release)
 
 		// 1) 计价(上游要求下单时带 expectedCredits 与 pricingVersion 锁价)
 		status, pb, err := mediaPrice(ctx, cred, priceBody)
 		if err != nil {
-			fail(w, 502, "计价请求失败: "+err.Error())
+			releaseOnce()
+			failUpErr(w, err)
 			return
 		}
 		if status != 200 {
+			releaseOnce()
 			mediaError(w, status, pb)
 			return
 		}
 		if json.Unmarshal(pb, &price) != nil || price.Credits == 0 {
+			releaseOnce()
 			fail(w, 502, "计价响应解析失败: "+string(pb))
 			return
 		}
@@ -177,16 +194,25 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		payload, _ := json.Marshal(genBody)
 		resp, err := upRequest(ctx, "POST", "/tools/image-video/generate", webHeaders(cred), payload)
 		if err != nil {
-			fail(w, 502, "下单请求失败: "+err.Error())
+			releaseOnce()
+			failUpErr(w, err)
 			return
 		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
+		releaseOnce()
 
-		// 限流与额度:媒体路径原来完全没处理,会把同一个号打死
+		if looksLikeChallenge(resp.StatusCode, resp.Header, b) {
+			d := blockEgress(egressPause())
+			logf("生图上游返回风控挑战页,暂停出站 %s", d.Round(time.Second))
+			failRetry(w, http.StatusServiceUnavailable, "上游返回风控挑战页,本机暂停出站,稍后重试", d)
+			return
+		}
+
+		// 限流与额度:按连续失败次数指数退避,并优先听上游 Retry-After
 		if cred.Account != nil && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
-			store.Cooldown(cred.Account.Name, accountCooldown())
-			logf("账号 %s 生图上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, accountCooldown())
+			d := store.Penalize(cred.Account.Name, retryAfter(resp), resp.StatusCode == http.StatusTooManyRequests)
+			logf("账号 %s 生图上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, d)
 		}
 		if cred.Account != nil && resp.StatusCode == 402 {
 			if bal, ok := packageBalance(cred); ok {
@@ -207,6 +233,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			if cred.Account != nil { // 记账:每号每天的免费生图额度有限;顺手记下任务归属,轮询才能问回同一个号
 				setGroupOwner(groupID, cred.Account.Name)
 				store.NoteImageGenerated(cred.Account.Name, in.Count)
+				store.Success(cred.Account.Name)
 				store.Save()
 			}
 			break
@@ -240,6 +267,10 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if groupID == "" {
+		if pickErr != nil { // 第二次换号时全在冷却 / 排队超时:把准确的 Retry-After 交给调用方
+			failCredErr(w, pickErr)
+			return
+		}
 		fail(w, 429, fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit()))
 		return
 	}
@@ -359,7 +390,7 @@ func handleWebMediaStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	cred, err := resolveWebCred(r)
 	if err != nil {
-		fail(w, 401, err.Error())
+		failCredErr(w, err)
 		return
 	}
 	wait, _ := time.ParseDuration(r.URL.Query().Get("wait") + "s")
@@ -475,7 +506,7 @@ func validMediaJSON(b []byte) []byte {
 func handleWebMediaModels(w http.ResponseWriter, r *http.Request) {
 	cred, err := resolveWebCred(r)
 	if err != nil {
-		fail(w, 401, err.Error())
+		failCredErr(w, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
@@ -494,7 +525,7 @@ func handleWebMediaModels(w http.ResponseWriter, r *http.Request) {
 func handleWebMediaEntitlements(w http.ResponseWriter, r *http.Request) {
 	cred, err := resolveWebCred(r)
 	if err != nil {
-		fail(w, 401, err.Error())
+		failCredErr(w, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
@@ -833,14 +864,14 @@ func handleWebMediaPrice(w http.ResponseWriter, r *http.Request) {
 	body := mediaPriceBody{ModelID: in.Model, VariantKey: in.Variant, Mode: in.Mode, Count: in.Count, Params: in.Params}
 	cred, err := resolveWebCred(r)
 	if err != nil {
-		fail(w, 401, err.Error())
+		failCredErr(w, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	status, b, err := mediaPrice(ctx, cred, body)
 	if err != nil {
-		fail(w, 502, "计价请求失败: "+err.Error())
+		failUpErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

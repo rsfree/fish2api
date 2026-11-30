@@ -53,7 +53,13 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 | `DISABLE_LOGIN` | 镜像里 `1` | 服务器模式：容器没有显示器，关掉**弹窗**登录。邮箱密码的无头自动登录不受影响（它不需要显示器）。 |
 | `TOKEN_VERIFY_INTERVAL_SECONDS` ✎ | `600` | 多久向上游验证一次 token 还能用。 |
 | `TOKEN_CHECK_INTERVAL_SECONDS` | `60` | 后台巡检周期。 |
-| `ACCOUNT_COOLDOWN_SECONDS` ✎ | `30` | 账号被上游 429/5xx 后冷却多久，期间轮询跳过它（`X-Account` 指定的不受影响）。 |
+| `ACCOUNT_COOLDOWN_SECONDS` ✎ | `30` | 账号被上游 429/5xx 后的基础冷却；连续失败按 2 倍指数退避（封顶 1 小时），并优先遵守上游的 `Retry-After`。 |
+| `ACCOUNT_MAX_CONCURRENCY` | `1` | 每个账号同时在途的上游请求数（启动时读取）；超出的请求排队。 |
+| `ACCOUNT_MIN_INTERVAL_MS` | `1200` | 同一账号两次上游请求的最小间隔（毫秒）。 |
+| `ACCOUNT_JITTER_PCT` | `30` | 请求间隔的抖动百分比（`1200ms` → `840~1560ms`）。 |
+| `ACCOUNT_QUEUE_TIMEOUT_SECONDS` | `25` | 排队超过这么久直接回 `429` + `Retry-After`，不再无限等。 |
+| `ACCOUNT_STICKY` | `1` | `0` = 关闭账号粘性，退回纯轮询；默认同一调用方在 10 分钟内固定用同一个号。 |
+| `EGRESS_PAUSE_SECONDS` | `60` | 上游返回 Cloudflare 挑战页后，全局暂停出站多久。 |
 | `CACHE_MAX_MB` ✎ | `256` | 结果缓存总量上限（MB），`0` 关闭缓存。 |
 | `CACHE_MAX_ITEM_MB` ✎ | `16` | 单条音频超过这个大小就不缓存。 |
 | `CACHE_TTL_SECONDS` ✎ | `86400` | 一条缓存最多留多久，`0` 不过期。 |
@@ -119,8 +125,9 @@ curl -X POST https://tts.example.com/api/web/tts \
   - **邮箱密码**（`provider` 留空、填了密码）：无头 Chromium 按真人节奏填表并提交，服务器上也能用，不需要显示器，也不需要先拷配置目录。
   - **GitHub / Google**（`provider` 设成 github / google）：服务用无头浏览器重走一遍 OAuth。服务器上没法弹窗，要先在电脑上用这个账号登录一次，把配置目录 `browser-profile/<账号名>` 拷到服务器的 `/data/browser-profile/` 下；里面的登录态一般能撑几个月。
 - **生图额度**：图像/视频生成按「每号每天 N 张」计（`IMAGE_DAILY_LIMIT`，默认 3，对应 fish 非会员免费档）。成功下单即计数，跨天自动归零；上游回 `FREE_IMAGE_DAILY_LIMIT_REACHED` 时把该号当天直接记满并换号重试。额度用完的号只在生图里被跳过，合成照常使用。
-- **上游限流**：合成与生图两条路径都会在 429/5xx 后冷却该号（`ACCOUNT_COOLDOWN_SECONDS`，默认 30 秒），402 则按额度用完摘除。冷却只影响轮询，`X-Account` 指定的请求不受影响。
-- **选账号**：`/api/web/*` 带 `X-Account: <账号名>`（或 `?account=`）用指定账号；不带就在可用账号间轮询；再不行用请求头 `X-Fish-Web-Token` 或 `FISH_WEB_TOKEN`；都没有返回 401。
+- **上游限流**：合成与生图两条路径都会在 429/5xx 后冷却该号（`ACCOUNT_COOLDOWN_SECONDS` 为基数，连续失败指数退避，优先遵守 `Retry-After`），402 则按额度用完摘除。冷却只影响轮询，`X-Account` 指定的请求不受影响。
+- **请求节奏**：每个账号有独立的并发上限（默认 1）和最小请求间隔（默认 1.2 秒，±30% 抖动），超出排队，排队超时回 429。上游回 Cloudflare 挑战页时全局暂停出站 `EGRESS_PAUSE_SECONDS`，避免把挑战升级成封禁。
+- **选账号**：`/api/web/*` 带 `X-Account: <账号名>`（或 `?account=`）用指定账号；不带就在可用账号间轮询（同一调用方 10 分钟内固定用同一个号）；再不行用请求头 `X-Fish-Web-Token` 或 `FISH_WEB_TOKEN`；都没有返回 401。
 
 ## 鉴权
 
@@ -408,7 +415,7 @@ curl https://new-api.example.com/v1/audio/speech \
 
 - **结果缓存**：同一段文字 + 同一个声音 + 同样参数，直接回放上次的音频（响应头 `X-Cache: HIT`），不打上游、不扣额度、也不取人机验证。没指定声音的请求不缓存。想每次都重新生成就改文字/参数，或在设置里把缓存上限设成 `0`。
 - **后台验证**：每 `TOKEN_VERIFY_INTERVAL_SECONDS` 向上游验证一次各账号的 token，提前踢掉失效的。
-- **失败冷却**：账号被上游 429 或 5xx 时，`ACCOUNT_COOLDOWN_SECONDS` 内轮询跳过它。
+- **失败冷却**：账号被上游 429 或 5xx 时，按 `ACCOUNT_COOLDOWN_SECONDS` 为基数指数退避（连续失败 30s → 60s → 120s …，封顶 1 小时），并优先遵守上游 `Retry-After`。
 - **额度用完**：上游对合成回 402 时记下这个账号当时的余额，之后合成的轮询跳过它（面板账号页显示「额度用完」）；后台每 6 小时看一次它的余额，比用完时多了（下个周期发了额度，或充了值）就自动放回。`X-Account` 指定的请求、图像和视频不受影响。
 - **人机验证**：容器启动时先预热，取到的验证复用 `RECAPTCHA_TTL_SECONDS` 秒，被上游判过期就自动换新重试一次。
 

@@ -33,9 +33,14 @@ import (
 // 这样整条链路(计价 → 下单 → 轮询)能离线验证,不花额度。
 var upstream = "https://api.fish.audio"
 
-// browserUA:上游 Cloudflare 会对无浏览器 UA 的 /task 等请求返回 403 挑战页
-// (2026-11 起生效;Go 默认的 Go-http-client/2.0 会被拦),所有上游请求统一带浏览器 UA。
-const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.113 Safari/537.36"
+// 上游 Cloudflare 会对无浏览器 UA 的 /task 等请求返回 403 挑战页(2026-11 起;Go 默认的
+// Go-http-client/2.0 会被拦)。UA 与 client hints 必须来自同一个版本号,否则"自称 Chrome
+// 却没有 sec-ch-ua"本身就是一条矛盾指纹。
+const (
+	chromeMajor = "136"
+	chromeBuild = chromeMajor + ".0.7103.113"
+	browserUA   = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chromeBuild + " Safari/537.36"
+)
 
 var (
 	store   = NewAccountStore()
@@ -186,6 +191,14 @@ func upRequest(ctx context.Context, method, path string, headers map[string]stri
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", browserUA)
 	}
+	// 只有带 body 的请求才发 Content-Type;GET 也带 application/json 不像浏览器。
+	if len(body) > 0 && req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	// 出口正在被挑战时一律不发,避免把风控从"挑战"升级成"封禁"。
+	if d := egressBlocked(); d > 0 {
+		return nil, fmt.Errorf("%w(还需 %s)", errEgressBlocked, d.Round(time.Second))
+	}
 	return http.DefaultClient.Do(req)
 }
 
@@ -315,10 +328,16 @@ func resolveCred(r *http.Request, spend, image bool) (*WebCred, error) {
 	name := cmp.Or(r.Header.Get("X-Account"), r.URL.Query().Get("account"))
 	var cred *WebCred
 	var err error
+	// 同一把调用方 key(或同一来源 IP)固定用一个号,避免"一个客户端每请求换一个账号";
+	// 显式指定账号时不参与粘性。单 key 高并发场景可设 ACCOUNT_STICKY=0 退回纯轮询。
+	affinity := ""
+	if name == "" && os.Getenv("ACCOUNT_STICKY") != "0" {
+		affinity = affinityOf(r)
+	}
 	if image {
-		cred, err = store.PickImage(name)
+		cred, err = store.PickFor(affinity, name, true, true)
 	} else {
-		cred, err = store.Pick(name, spend)
+		cred, err = store.PickFor(affinity, name, spend, false)
 	}
 	if err == nil {
 		recOf(r).Account = cred.Account.Name // 请求记录里记下实际用的账号(见 admin.go)
@@ -365,10 +384,20 @@ func tokenOK(token string) bool {
 
 func webHeaders(cred *WebCred) map[string]string {
 	h := map[string]string{
-		"Authorization": "Bearer " + cred.Token,
-		"Content-Type":  "application/json",
-		"Origin":        "https://fish.audio",
-		"Referer":       "https://fish.audio/",
+		"Authorization":   "Bearer " + cred.Token,
+		"Accept":          "*/*",
+		"Accept-Language": "en-US,en;q=0.9",
+		"Origin":          "https://fish.audio",
+		"Referer":         "https://fish.audio/",
+		"User-Agent":      browserUA,
+		// client hints 与 UA 同版本,sec-fetch-* 与 fish.audio → api.fish.audio 的跨子域请求一致。
+		"sec-ch-ua":          `"Chromium";v="` + chromeMajor + `", "Google Chrome";v="` + chromeMajor + `", "Not.A/Brand";v="99"`,
+		"sec-ch-ua-mobile":   "?0",
+		"sec-ch-ua-platform": `"Windows"`,
+		"Sec-Fetch-Dest":     "empty",
+		"Sec-Fetch-Mode":     "cors",
+		"Sec-Fetch-Site":     "same-site",
+		"Priority":           "u=1, i",
 	}
 	if cred.TeamID != "" {
 		h["x-team-id"] = cred.TeamID
@@ -579,7 +608,18 @@ func isRecaptchaRejection(resp *http.Response) bool {
 	return false
 }
 
-// serveWebTTS 选账号、发 /task、401 时重登重试、把音频流回去;/api/web/tts 和 OpenAI 兼容接口共用。
+// postTaskGated 发起 /task 前先过账号节奏闸门:同一个号同时只放一个请求,两次请求之间留间隔 + 抖动。
+// 闸门只护住"请求已发出、响应头已到"这一段,不占用后续流式回传的时间。
+func postTaskGated(ctx context.Context, cred *WebCred, in *webTTSRequest) (*http.Response, error) {
+	release, err := gates.forKey(gateKey(cred)).acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return postTask(ctx, cred, in)
+}
+
+// serveWebTTS 选账号、发 /task、401 时换号重试、把音频流回去;/api/web/tts 和 OpenAI 兼容接口共用。
 func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 	if in.Text == "" {
 		fail(w, 400, "text 不能为空")
@@ -600,15 +640,15 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 	}
 	cred, err := resolveCred(r, true, false)
 	if err != nil {
-		fail(w, 401, err.Error())
+		failCredErr(w, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
 	defer cancel()
 
-	resp, err := postTask(ctx, cred, in)
+	resp, err := postTaskGated(ctx, cred, in)
 	if err != nil {
-		fail(w, 502, "请求失败: "+err.Error())
+		failUpErr(w, err)
 		return
 	}
 	if isRecaptchaRejection(resp) { // 缓存的 token 刚好被上游判过期:强制换新重试一次
@@ -617,37 +657,52 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 			fail(w, 502, "重新获取人机验证失败: "+terr.Error())
 			return
 		}
-		resp, err = postTask(ctx, cred, in)
+		resp, err = postTaskGated(ctx, cred, in)
 		if err != nil {
-			fail(w, 502, "请求失败: "+err.Error())
+			failUpErr(w, err)
 			return
 		}
 	}
-	if err == nil && resp.StatusCode == 401 && cred.Account != nil {
-		// 账号库里的 token 被上游拒了:重登一次再试;重登不成就丢掉这个 token,轮询不再选它
-		resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized && cred.Account != nil {
+		// 账号库里的 token 被上游拒了。不在请求里同步重登 —— 登录是评分最严的端点,
+		// 高峰期会把号打成 login_failed;先丢掉 token 交给后台按退避重登,本次换一个号重试。
 		name := cred.Account.Name
-		logf("账号 %s 的 token 已失效,尝试自动重登", name)
-		if cred.Token, err = store.Login(name, false); err != nil {
-			store.Invalidate(name, "token 已失效(上游 401),自动重登也失败: "+err.Error())
-			store.Save() // 不存的话,重启后死 token 又从文件里读回来、又被当成可用
-			fail(w, 401, "token 失效且自动重登失败: "+err.Error())
+		resp.Body.Close()
+		store.Invalidate(name, "上游 401:token 已失效,已转后台重登")
+		store.Save() // 不存的话,重启后死 token 又从文件里读回来、又被当成可用
+		recOf(r).Account = ""
+		logf("账号 %s 的 token 已失效,已转后台重登", name)
+		alt, aerr := resolveCred(r, true, false)
+		if aerr != nil || alt.Token == cred.Token {
+			failRetry(w, http.StatusUnauthorized,
+				"账号 "+name+" 的 token 已失效,已转后台重登;稍后重试,或用 X-Account 指定其他账号", 5*time.Second)
 			return
 		}
-		resp, err = postTask(ctx, cred, in)
+		cred = alt
+		resp, err = postTaskGated(ctx, cred, in)
+		if err != nil {
+			failUpErr(w, err)
+			return
+		}
 	}
-	if err != nil {
-		fail(w, 502, "上游请求失败: "+err.Error())
+	if challengeResponse(resp) { // Cloudflare 挑战页:全局暂停,继续打只会让风控升级
+		resp.Body.Close()
+		d := blockEgress(egressPause())
+		logf("上游返回风控挑战页,暂停出站 %s", d.Round(time.Second))
+		failRetry(w, http.StatusServiceUnavailable, "上游返回风控挑战页,本机暂停出站,稍后重试", d)
 		return
 	}
 	if cred.Account != nil && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
-		store.Cooldown(cred.Account.Name, accountCooldown())
-		logf("账号 %s 上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, accountCooldown())
+		d := store.Penalize(cred.Account.Name, retryAfter(resp), resp.StatusCode == http.StatusTooManyRequests)
+		logf("账号 %s 上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, d)
 	}
 	if cred.Account != nil && resp.StatusCode == 402 { // 额度用完:轮询先跳过它,余额涨回来(下个月发额度或充了值)自动放回,见 RefreshLoop
 		bal, _ := packageBalance(cred)
 		store.SetCreditOut(cred.Account.Name, bal)
 		logf("账号 %s 额度用完(还剩 %.0f),轮询先跳过它,余额涨回来自动放回", cred.Account.Name, bal)
+	}
+	if cred.Account != nil && resp.StatusCode == http.StatusOK {
+		store.Success(cred.Account.Name)
 	}
 	if id := resp.Header.Get("task-id"); id != "" {
 		w.Header().Set("X-Task-Id", id)
@@ -803,7 +858,7 @@ func resolveVoice(ctx context.Context, voice string) (string, error) {
 func handleWebCredit(w http.ResponseWriter, r *http.Request) {
 	cred, err := resolveWebCred(r)
 	if err != nil {
-		fail(w, 401, err.Error())
+		failCredErr(w, err)
 		return
 	}
 	uid := cred.UserID
@@ -861,7 +916,7 @@ func wallet(ctx context.Context, path string, headers map[string]string) any {
 func handleWebTask(w http.ResponseWriter, r *http.Request) {
 	cred, err := resolveWebCred(r)
 	if err != nil {
-		fail(w, 401, err.Error())
+		failCredErr(w, err)
 		return
 	}
 	proxyJSON(w, r, "/task/"+url.PathEscape(r.PathValue("task_id")), webHeaders(cred))
