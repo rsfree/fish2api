@@ -12,6 +12,9 @@ name: release
 #      缺了就是 exit 128。症状是"镜像有了、tag 和 Release 没有"，极易误判成权限问题。
 #   4. 镜像冒烟（起容器 → /health 自报版本 → 鉴权成对断言）放在 push **之前**：
 #      冒烟不过就不推，GHCR 里永远不会出现坏镜像。
+#   5. docker 系 action 已升到 Node 24 运行时（login v4 / qemu v4 / buildx v4 / build-push v7），
+#      需要 runner ≥ 2.327.1（GitHub 托管 runner 满足）。升大版本前先核对输入参数是否被删：
+#      setup-buildx v4 移除了废弃 inputs/outputs，本文件只用默认值，安全。
 
 on:
   push:
@@ -152,8 +155,8 @@ jobs:
           ls -la dist
           (cd dist && sha256sum * > SHA256SUMS)
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
 
       # 冒烟放在 push 之前：镜像坏在本地，不进 GHCR。
       - name: Smoke test image (pre-push)
@@ -184,7 +187,7 @@ jobs:
           echo "smoke ok"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -192,7 +195,7 @@ jobs:
 
       # 先推镜像、后打 tag（见文件头第 2 条）。
       - name: Build and push image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
