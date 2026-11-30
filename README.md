@@ -215,22 +215,40 @@ POST /v1/audio/speech
 
 OpenAI 的 `instructions` 字段 Fish 没有对应功能，会被忽略；要控制语气请在文字里写标签。
 
-### 语音转写（暂不支持）
+### 语音转写（网页任务已打通，端点未实现）
 
-`POST /v1/audio/transcriptions` 目前没有实现。原因不在协议，在钱包：上游 Fish 的 `/v1/asr` 只吃 **API 积分**，和订阅套餐 credits 是两个独立钱包。2026-12-01 实测：网页 token 能通过 `/v1/asr` 的认证（不是 401），但 API 余额为 0 时直接返回 `402 Insufficient API credit`；面板里 13 个号当前都是 0。
+`POST /v1/audio/transcriptions` 还没写，但上游链路已经抓通：**Fish 网页端有一个正式的 `stt` 任务，扣订阅套餐 credits，不需要 API 积分**。它既不是官网 demo 的 `/task/instant`，也不是官方 API 的 `/v1/asr`。
 
-以后要加，按官方能力做，不要拿官网 `/speech-to-text/` 的短音频 demo 冒充正式转写：
+2026-12-01 实测链路（fish1，3.75s 音频）：
 
-| 维度 | 官方 `/v1/asr` |
-| --- | --- |
-| 认证 | `Authorization: Bearer <API key>`；网页 token 也能过认证，但同样扣 API 积分 |
-| 模型 | 请求头 `model: transcribe-1-pro`（推荐，≤60 分钟）或 `transcribe-1`；放 body 会被忽略 |
-| 入参 | multipart：`audio`（必填，只能一个）、`language`、`ignore_timestamps`、`tag_audio_events`、`diarize`、`num_speakers` / `min_speakers` / `max_speakers` |
-| 限制 | 单请求 ≤50 MiB、≤60 分钟；支持 WAV / MP3 / AAC / FLAC / Ogg / WebM / MOV |
-| 返回 | `text`、`duration`、`segments`（词级 `text/start/end`）、`language`、`language_code`、`request_id`；`ignore_timestamps=true` 时 `segments=[]` |
-| 计费 | $0.36 / 音频小时（API 积分），不占订阅 credits |
+1. `POST https://api.fish.audio/task/upload-url`，`purpose: "stt_input"`，带 `file_name` / `file_size` / `content_type` → 预签名 `upload_url`（`PUT`）。
+2. `PUT upload_url` 上传原始音视频字节。
+3. `POST https://api.fish.audio/task`：
 
-官网 `/speech-to-text/` 页面上的 demo 走 `/task/instant`（SSE，会顺带跑 TTS 和对齐；前端限录音 60s、上传 120s）。它对未登录访客开放、按 session 限次，客户端不显示也不刷新余额——**是否扣订阅 credits 未实测**（自动化被 reCAPTCHA 拦下），从访客可用和无计费提示看更像免费 demo。无论扣不扣，都不适合包成正式转写 API。
+```json
+{
+  "type": "stt",
+  "uploaded_object_key": "stt_input/<uid>/<uuid>/x.wav",
+  "file_name": "x.wav",
+  "file_size": 124054,
+  "content_type": "audio/wav",
+  "duration_sec": 3.748688,
+  "tag_audio_events": false,
+  "num_speakers": null,
+  "enable_voice_separation": true
+}
+```
+
+4. `GET /task/{id}` 轮询；`finished` 后 `credit_count` 是扣费，`result` 指向 `stt_output/{id}/manifest.json`（公开可读）。
+5. 取结果：
+   - `GET /task/{id}/stt-result` → `{source_window:{duration_sec}, result:{speakers, segments:[{id,start,end,speaker,text,words:[{word,start,end,...}]}]}}`
+   - `POST /task/{id}/stt-export` `{format:"json"|"srt"|"vtt", include_tags, include_speaker, punctuation, split_mode, max_tokens, word_level_timestamps}` → `{url}`；json/srt/vtt 由上游直接渲染，下载即用。
+
+实测：3.75s → `estimated_credit_count: 187`、`billable_minutes: 1`、实际扣 187，即 **187 credits/分钟，不足 1 分钟按 1 分钟**。网页端限制（前端代码）：单文件 ≤1 GiB、≤600 分钟，支持音频/视频。`num_speakers` 取 1–16 或 null；`tag_audio_events` 默认 true；`enable_voice_separation` 控制人声分离。
+
+作为对照，官方 API 的 `/v1/asr` 走的是另一个钱包（API 积分，$0.36/小时），当前 13 个号 API 余额为 0，直接 402；网页 `stt` 任务不受这个限制。
+
+官网 `/speech-to-text/` 页面上的 demo 仍走 `/task/instant`（SSE，会顺带跑 TTS 和对齐；前端限录音 60s、上传 120s），只适合演示，不要拿它冒充正式转写。
 
 ### Fish 官方兼容接口（插件用）
 
