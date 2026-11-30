@@ -246,6 +246,8 @@ OpenAI 的 `instructions` 字段 Fish 没有对应功能，会被忽略；要控
 
 实测：3.75s → `estimated_credit_count: 187`、`billable_minutes: 1`、实际扣 187，即 **187 credits/分钟，不足 1 分钟按 1 分钟**。网页端限制（前端代码）：单文件 ≤1 GiB、≤600 分钟，支持音频/视频。`num_speakers` 取 1–16 或 null；`tag_audio_events` 默认 true；`enable_voice_separation` 控制人声分离。
 
+**成本对比**：按 Plus 年付（$132/年，250k credits/月）折算，187 credits ≈ $0.0082/分钟（$0.49/小时）；Plus 月付约 $0.67/小时，Pro 年付约 $0.42/小时。官方 `/v1/asr` 是 **$0.36/小时**，所以网页 `stt` 按现金成本比 API **贵 1.2–1.9 倍**；短音频还有 1 分钟起步价，3.75s 的网页成本约是 API 的 22–30 倍。它只适合「订阅额度已经付了、不想再充 API 积分」的场景；正式/走量 ASR 仍应走官方 API。
+
 作为对照，官方 API 的 `/v1/asr` 走的是另一个钱包（API 积分，$0.36/小时），当前 13 个号 API 余额为 0，直接 402；网页 `stt` 任务不受这个限制。
 
 官网 `/speech-to-text/` 页面上的 demo 仍走 `/task/instant`（SSE，会顺带跑 TTS 和对齐；前端限录音 60s、上传 120s），只适合演示，不要拿它冒充正式转写。
