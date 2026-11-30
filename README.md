@@ -230,7 +230,7 @@ OpenAI 的 `instructions` 字段 Fish 没有对应功能，会被忽略；要控
 | 返回 | `text`、`duration`、`segments`（词级 `text/start/end`）、`language`、`language_code`、`request_id`；`ignore_timestamps=true` 时 `segments=[]` |
 | 计费 | $0.36 / 音频小时（API 积分），不占订阅 credits |
 
-官网 `/speech-to-text/` 页面上的 demo 走 `/task/instant`（SSE，吃订阅 credits，还会顺带跑 TTS 和对齐），时长有限，只适合演示，不适合包成正式转写 API。
+官网 `/speech-to-text/` 页面上的 demo 走 `/task/instant`（SSE，会顺带跑 TTS 和对齐；前端限录音 60s、上传 120s）。它对未登录访客开放、按 session 限次，客户端不显示也不刷新余额——**是否扣订阅 credits 未实测**（自动化被 reCAPTCHA 拦下），从访客可用和无计费提示看更像免费 demo。无论扣不扣，都不适合包成正式转写 API。
 
 ### Fish 官方兼容接口（插件用）
 
