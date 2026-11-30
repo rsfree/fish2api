@@ -475,6 +475,8 @@ type apiTTSRequest struct {
 	ChunkLength int            `json:"chunk_length"`
 	Features    []string       `json:"features"`
 	Extra       map[string]any `json:"extra"`
+	AudioURL    string         `json:"audio_url"` // 官方 API 模式暂不支持，显式 400
+	Consent     bool           `json:"consent"`
 }
 
 func handleAPIKeyTTS(w http.ResponseWriter, r *http.Request) {
@@ -490,6 +492,10 @@ func handleAPIKeyTTS(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if in.AudioURL != "" {
+		fail(w, 400, "API key 模式暂不支持 audio_url；请用 /v1/audio/speech（网页额度）或 extra.references（需 API 积分）")
 		return
 	}
 	if in.Text == "" {
@@ -537,6 +543,9 @@ type webTTSRequest struct {
 	Sampler   map[string]any `json:"sampler"`
 	GroupID   string         `json:"group_id"`
 	Extra     map[string]any `json:"extra"`
+	AudioURL  string         `json:"audio_url"` // 非空时先按它建/复用公开克隆声音
+	Consent   bool           `json:"consent"`   // 必须为 true，表示调用方有克隆授权
+	cred      *WebCred       `json:"-"`         // 克隆时选定的账号，TTS 复用同一个
 }
 
 // buildTaskBody 拼网页前端同款的 POST /task 请求体。
@@ -585,12 +594,18 @@ func handleWebTTS(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
+	if !prepareCloneVoice(w, r, &in) {
+		return
+	}
 	serveWebTTS(w, r, &in)
 }
 
+// recaptchaTokenFn 只给测试替换；生产就是 recaptchaToken。
+var recaptchaTokenFn = recaptchaToken
+
 // postTask 发起一次 /task:自动带上 reCAPTCHA token(recaptchaToken 内部有缓存)。
 func postTask(ctx context.Context, cred *WebCred, in *webTTSRequest) (*http.Response, error) {
-	token, err := recaptchaToken(false)
+	token, err := recaptchaTokenFn(false)
 	if err != nil {
 		return nil, err
 	}
@@ -641,10 +656,14 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 			return
 		}
 	}
-	cred, err := resolveCred(r, true, false)
-	if err != nil {
-		failCredErr(w, err)
-		return
+	cred := in.cred // 带 audio_url 时已在入口处选好号并建/复用了声音，TTS 必须用同一个号
+	var err error
+	if cred == nil {
+		cred, err = resolveCred(r, true, false)
+		if err != nil {
+			failCredErr(w, err)
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
 	defer cancel()
@@ -742,6 +761,8 @@ type fishExtras struct {
 	GroupID    string            `json:"group_id"`
 	Extra      map[string]any    `json:"extra"`
 	References []json.RawMessage `json:"references"` // 参考音频克隆:网页这条路还没接,收到就报错
+	AudioURL   string            `json:"audio_url"`  // 网页模式:先建/复用公开克隆声音，再合成
+	Consent    bool              `json:"consent"`    // audio_url 必填，表示有克隆授权
 }
 
 func (x fishExtras) applyTo(req *webTTSRequest) {
@@ -783,7 +804,13 @@ func handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
+	audioURL := cmp.Or(in.AudioURL, in.Metadata.AudioURL, in.Provider.Options.Fish.AudioURL)
+	consent := in.Consent || in.Metadata.Consent || in.Provider.Options.Fish.Consent
 	if len(in.References)+len(in.Metadata.References)+len(in.Provider.Options.Fish.References) > 0 {
+		if audioURL != "" {
+			fail(w, 400, "audio_url 与 references 不能同时使用:audio_url 走网页公开克隆,references 走官方 API")
+			return
+		}
 		fail(w, 400, "暂不支持参考音频克隆(references):fish2api 走网页额度,网页这条路还没接参考音频")
 		return
 	}
@@ -804,7 +831,22 @@ func handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 	in.fishExtras.applyTo(&req)
 	in.Metadata.applyTo(&req)
 	in.Provider.Options.Fish.applyTo(&req)
-	if in.Voice != "" && in.Voice != "default" {
+	if audioURL != "" {
+		cred, err := resolveCred(r, true, false)
+		if err != nil {
+			failCredErr(w, err)
+			return
+		}
+		cloneCtx, cancel := context.WithTimeout(r.Context(), cloneTimeout)
+		id, err := cloneVoiceForRequest(cloneCtx, r, cred, audioURL, consent)
+		cancel()
+		if err != nil {
+			failCloneErr(w, err)
+			return
+		}
+		req.VoiceID = id
+		req.cred = cred
+	} else if in.Voice != "" && in.Voice != "default" {
 		var ids []any
 		for v := range strings.SplitSeq(in.Voice, ",") {
 			id, err := resolveVoice(r.Context(), strings.TrimSpace(v))
