@@ -294,6 +294,7 @@ tr.click{cursor:pointer}
       <option value="s2-pro">S2 Pro</option>
       <option value="s1">S1</option>
     </select>
+    <div class="hint" id="ttsRate" style="margin-top:4px">计费:1 credit / UTF-8 字节(1 个汉字 3 credits、1 个英文字符 1 credit),四个模型同价;命中缓存不计费</div>
     <div class="row">
       <div><label>语速 <span id="speedV" class="hint">1.00x</span></label><input type="range" id="speed" min="0.5" max="2" step="0.05" value="1"></div>
       <div><label>音量 <span id="volV" class="hint">0 dB</span></label><input type="range" id="vol" min="-10" max="10" step="1" value="0"></div>
@@ -304,6 +305,7 @@ tr.click{cursor:pointer}
     <label>文本 <span class="hint">· 点标签插入光标处;选中文字再点可整段包进标签</span></label>
     <div class="chips" id="tagChips"></div>
     <textarea id="text" placeholder="输入要合成的文本…">你好,这是通过本地 API 调用 Fish Audio 生成的语音。[停顿] 测试成功。</textarea>
+    <div class="hint" id="ttsPrice" style="margin-top:8px"></div>
     <div style="display:flex;align-items:center;gap:12px;margin-top:12px">
       <button class="primary" id="genBtn" style="padding:8px 24px">▶ 生成语音</button>
       <span class="hint" id="genState"></span>
@@ -575,7 +577,7 @@ function loadBalance(name){
   apiJSON('/api/web/credit?account='+encodeURIComponent(name))
     .then(function(d){var p=d.package;credit[name]=p&&typeof p.balance==='number'?p.balance:null;balances[name]=fmtCredit(p)})
     .catch(function(){credit[name]=null;balances[name]='<span class="tag t-err">查询失败</span>'})
-    .then(renderAccounts);
+    .then(function(){renderAccounts();if($('ttsPrice'))ttsEstimate()});
 }
 // 套餐钱包:balance 剩余 / total 本期总额 / type 套餐类型(字段 2026-10-25 用真账号核对过)
 function fmtCredit(p){
@@ -770,11 +772,27 @@ function loadPrefs(){
   if(prefs.backend)$('backend').value=prefs.backend; if(prefs.format)$('fmt').value=prefs.format;
   if(prefs.speed)$('speed').value=prefs.speed; if(prefs.vol)$('vol').value=prefs.vol;
   if(prefs.text!=null)$('text').value=prefs.text; if(prefs.voice)selVoice=prefs.voice;
-  renderRecent(); updateSliders();
+  renderRecent(); updateSliders(); ttsEstimate();
 }
 ['account','backend','fmt','speed','vol','text'].forEach(function(id){$(id).addEventListener('change',savePrefs)});
 $('speed').oninput=$('vol').oninput=updateSliders;
 function updateSliders(){$('speedV').textContent=parseFloat($('speed').value).toFixed(2)+'x';$('volV').textContent=$('vol').value+' dB'}
+
+// ---------- 网页合成计价 ----------
+// 上游按输入文本的 UTF-8 字节扣套餐 credits:1 字节 = 1 credit。
+// 2026-12-01 实测:100 汉字 = 300、100 英文字符 = 100、500 英文字符 = 500;
+// drama-3 / s2.1-pro / s2-pro / s1 同价。标签([停顿]、<whisper>)也算字节,实际以扣费为准。
+function ttsEstimate(){
+  var text=$('text').value||'', bytes;
+  try{ bytes=new TextEncoder().encode(text).length }catch(e){ bytes=unescape(encodeURIComponent(text)).length }
+  var acc=$('account').value, bal=credit[acc], s='预估 '+bytes.toLocaleString()+' credits';
+  if(bytes) s+='(文本 '+bytes.toLocaleString()+' 字节)';
+  if(typeof bal==='number') s+=' · 该账号余额 '+bal.toLocaleString();
+  $('ttsPrice').textContent=s;
+}
+$('text').addEventListener('input',ttsEstimate);
+$('account').addEventListener('change',ttsEstimate);
+$('backend').addEventListener('change',ttsEstimate);
 
 // ---------- 标签插入 ----------
 var TAGS=['[停顿]','[笑着说]','[叹气]','[语气加重]','<whisper></whisper>','<strong></strong>'];
@@ -785,7 +803,7 @@ $('tagChips').onclick=function(e){
   var ins=mid>0&&sel?t.slice(0,mid+1)+sel+t.slice(mid+1):t;
   ta.setRangeText(ins,s,en,'end');
   if(mid>0&&!sel) ta.setSelectionRange(s+mid+1,s+mid+1);
-  ta.focus(); savePrefs();
+  ta.focus(); savePrefs(); ttsEstimate();
 };
 
 // ---------- 合成 ----------
@@ -1273,20 +1291,22 @@ function mediaCollectParams(){
   return out;
 }
 // 计价预览(不扣费)+ 账号余额显示
-var priceTimer=null;
+var priceTimer=null, priceSeq=0;
 function mediaPricePreview(){
   clearTimeout(priceTimer);
+  var seq=++priceSeq; // 切模型/参数快时只认最后一次请求的响应,免得旧价覆盖新价
   priceTimer=setTimeout(function(){
     var acc=$('mAccount').value, model=$('mModel').value;
     if(!acc||!model){ $('mPrice').textContent=''; return }
-    var def=mSchema[model]||{};
+    if(!mSchema[model]){ $('mPrice').textContent='该模型没有档位表,无法预估价格'; return }
+    var def=mSchema[model];
     var body={model:model,variant:def.variant||'t2i',mode:def.mode||'image',count:parseInt($('mCount').value,10)||1,params:mediaCollectParams()};
     apiJSON('/api/web/media/price',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-      .then(function(d){ $('mPrice').textContent='预估消耗 '+d.credits+' credits'+(d.perItemCredits&&d.count>1?'('+d.perItemCredits+'/张)':''); })
-      .catch(function(e){ $('mPrice').textContent='计价: '+e.message.slice(0,80) });
+      .then(function(d){ if(seq!==priceSeq)return; $('mPrice').textContent='预估消耗 '+d.credits+' credits'+(d.perItemCredits&&d.count>1?'('+d.perItemCredits+'/张)':''); })
+      .catch(function(e){ if(seq!==priceSeq)return; $('mPrice').textContent='计价: '+e.message.slice(0,80) });
   },250);
 }
-$('mAccount').onchange=function(){mediaShowBalance()};
+$('mAccount').onchange=function(){mediaShowBalance();mediaPricePreview()};
 $('mCount').oninput=mediaPricePreview;
 function mediaShowBalance(){
   var acc=$('mAccount').value; if(!acc){return}

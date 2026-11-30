@@ -428,12 +428,15 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleModels(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"models": []map[string]string{
-		{"id": "drama-3", "name": "Fish Audio Drama 3", "note": "网页默认,擅长表演/多说话人"},
-		{"id": "s2.1-pro", "name": "S2.1 Pro", "note": "官方默认旗舰"},
-		{"id": "s2-pro", "name": "S2 Pro", "note": "支持多说话人 model_id 数组"},
+	// credits_per_byte:网页合成扣套餐 credits 的口径,按输入文本的 UTF-8 字节计,1 字节 = 1 credit。
+	// 2026-12-01 实测:100 汉字 = 300、100 英文字符 = 100、500 英文字符 = 500,四个网页模型同价。
+	// 上游调价时,这里和面板「语音合成」页的预估一起改。s2.1-pro-free 只走官方 API,不吃套餐额度。
+	writeJSON(w, 200, map[string]any{"models": []map[string]any{
+		{"id": "drama-3", "name": "Fish Audio Drama 3", "note": "网页默认,擅长表演/多说话人", "credits_per_byte": 1},
+		{"id": "s2.1-pro", "name": "S2.1 Pro", "note": "官方默认旗舰", "credits_per_byte": 1},
+		{"id": "s2-pro", "name": "S2 Pro", "note": "支持多说话人 model_id 数组", "credits_per_byte": 1},
 		{"id": "s2.1-pro-free", "name": "S2.1 Pro Free", "note": "免费档(仅 API 模式)"},
-		{"id": "s1", "name": "S1", "note": "旧模型"},
+		{"id": "s1", "name": "S1", "note": "旧模型", "credits_per_byte": 1},
 	}})
 }
 

@@ -183,6 +183,8 @@ curl -X POST https://tts.example.com/api/web/tts \
 
 **文字标签**：文字原样交给 Fish，网页上能用的写法这里都能用，比如 `[停顿]`、`[笑着说]`、`[叹气]`、`[语气加重]`、`<whisper>悄悄话</whisper>`、`<strong>重读</strong>`；S2 系列模型也认句首用方括号写的英文语气描述。
 
+**计费**：上游按本次生成内容的 UTF-8 字节扣套餐 credits，1 字节 = 1 credit —— 1 个汉字 3 credits、1 个英文字符 1 credit；四个网页模型（`drama-3`、`s2.1-pro`、`s2-pro`、`s1`）同价（2026-12-01 实测：100 汉字扣 300、500 英文字符扣 500）。面板「语音合成」页会按当前文本实时预估，命中结果缓存不计费；控制标签可能不计入实际扣费，以账号余额变化为准。`GET /api/models` 里的 `credits_per_byte` 是同一口径。
+
 **声音从哪找**：`GET /api/voices?title=名字&language=zh&page_size=20` 搜公开声音库（参数原样转给 Fish 的 `/model`），返回里的 `_id` 就是 `voice_id`；面板「语音合成」页能直接搜和试听。
 
 ### OpenAI 兼容语音
