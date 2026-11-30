@@ -41,6 +41,10 @@ var (
 	pushKey = os.Getenv("PUSH_KEY")                         // 那台服务器的 ACCESS_KEY
 )
 
+// version 由构建时注入:go build -ldflags "-X main.version=1.2.3"。
+// 源码直接 go run / go build 时为 dev。/health 回显它,发版流水线据此断言镜像自报版本。
+var version = "dev"
+
 // accountCooldown 账号上游 429/5xx 后冷却多久。面板「设置」里能改、保存即生效(见 admin.go),所以现读。
 func accountCooldown() time.Duration {
 	return time.Duration(envInt("ACCOUNT_COOLDOWN_SECONDS", 30)) * time.Second
@@ -368,6 +372,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	total, usable := store.Stats()
 	writeJSON(w, 200, map[string]any{
 		"status":               "ok",
+		"version":              version,
 		"api_key_configured":   os.Getenv("FISH_API_KEY") != "",
 		"web_token_configured": os.Getenv("FISH_WEB_TOKEN") != "",
 		"accounts_total":       total,
