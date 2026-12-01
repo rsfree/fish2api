@@ -1054,8 +1054,9 @@ func verifyAndPush(w http.ResponseWriter, name string) bool {
 // handleAccountPatch 改账号设置,目前只有 provider(自动续期方式)。
 func handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Provider *string `json:"provider"`
-		Plan     *string `json:"plan"`
+		Provider   *string `json:"provider"`
+		Plan       *string `json:"plan"`
+		ForceImage *bool   `json:"force_image"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
@@ -1080,6 +1081,12 @@ func handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !store.SetPlan(name, *in.Plan) {
+			fail(w, 404, "账号不存在: "+name)
+			return
+		}
+	}
+	if in.ForceImage != nil {
+		if !store.SetForceImage(name, *in.ForceImage) {
 			fail(w, 404, "账号不存在: "+name)
 			return
 		}

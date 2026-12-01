@@ -112,6 +112,9 @@ type Account struct {
 	// ImageBlockedUntil 上游 RISK_DAILY_LIMIT 风控日限额的截止(UTC 次日 0 点);
 	// 在此之前生图轮询跳过它。这不是"免费额度用完",不能记进 ImageUsed。
 	ImageBlockedUntil time.Time `json:"image_blocked_until,omitempty"`
+	// ForceImage 强制参与生图轮询:忽略本地额度与风控挡板。用于"这个号只管生图,
+	// 上游拒也让它每次试"的场景(面板「生图:强制」)。
+	ForceImage bool `json:"force_image,omitempty"`
 	lastAttempt   time.Time // 上次自动登录失败的时间,用于退避
 	cooldownUntil time.Time // 上游 429/5xx 后的冷却截止,轮询期间跳过它
 	failStreak    int       // 连续被上游 429/5xx 的次数,决定指数退避档位;一次成功就清零
@@ -259,6 +262,18 @@ func (s *AccountStore) SetPlan(name, plan string) bool {
 	}
 	a.PlanOverride = plan
 	a.EntSync = 0
+	return true
+}
+
+// SetForceImage 强制该号参与生图轮询(忽略额度/风控挡板);账号不存在返回 false。
+func (s *AccountStore) SetForceImage(name string, on bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return false
+	}
+	a.ForceImage = on
 	return true
 }
 
@@ -631,7 +646,7 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred,
 		if !s.usable(x) || (spend && x.CreditOut != nil) {
 			continue
 		}
-		if image && (x.imageLeft() == 0 || now.Before(x.ImageBlockedUntil)) {
+		if image && !x.ForceImage && (x.imageLeft() == 0 || now.Before(x.ImageBlockedUntil)) {
 			// 今天免费张数已用完,或上游风控日限额未解:留给 TTS 和其他号
 			quotaOut++
 			continue
@@ -734,6 +749,7 @@ func (s *AccountStore) view(a *Account) map[string]any {
 		"status": a.Status, "usable": s.usable(a), "credit_out": a.CreditOut != nil, "last_error": a.LastError, "user_id": a.UserID,
 		"image_left": a.imageLeft(), "image_limit": a.imageLimit(), // image_limit=0 表示不限(会员)
 		"plan": a.Plan, "plan_override": a.PlanOverride,
+		"force_image": a.ForceImage,
 		"cooldown_seconds": max(0, int(time.Until(a.cooldownUntil).Seconds())),
 		"image_blocked_seconds": max(0, int(time.Until(a.ImageBlockedUntil).Seconds())),
 		"team_id": a.TeamID, "workspace_id": a.WorkspaceID,

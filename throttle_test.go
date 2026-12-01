@@ -538,3 +538,29 @@ func TestPlanOverrideAndMemberLimit(t *testing.T) {
 		t.Fatalf("手动标回免费应回到 3,得到 %d", got)
 	}
 }
+
+// 强制生图:忽略当天额度与风控挡板,让指定号每次都参与生图轮询。
+func TestForceImageIgnoresQuotaAndRisk(t *testing.T) {
+	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
+	t.Setenv("IMAGE_DAILY_LIMIT", "3")
+	s := NewAccountStore()
+	s.Accounts = []*Account{{
+		Name: "vip", Token: "tok", Status: "ok", Plan: "free",
+		ImageDay: time.Now().Format("2006-01-02"), ImageUsed: 3,
+		ImageBlockedUntil: time.Now().Add(time.Hour),
+	}}
+
+	if _, err := s.PickImage(""); !errors.Is(err, errNoImageQuota) {
+		t.Fatalf("默认应被额度+风控挡板跳过,得到 %v", err)
+	}
+	if !s.SetForceImage("vip", true) {
+		t.Fatal("SetForceImage 应成功")
+	}
+	if _, err := s.PickImage(""); err != nil {
+		t.Fatalf("强制后应参与生图: %v", err)
+	}
+	s.SetForceImage("vip", false)
+	if _, err := s.PickImage(""); !errors.Is(err, errNoImageQuota) {
+		t.Fatalf("关闭强制后应回到跳过,得到 %v", err)
+	}
+}

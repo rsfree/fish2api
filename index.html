@@ -574,7 +574,9 @@ function renderAccounts(){
       '<option value="free"'+planSel('free')+'>套餐:免费</option>'+
       '<option value="plus"'+planSel('plus')+'>套餐:Plus(不限)</option>'+
       '<option value="pro"'+planSel('pro')+'>套餐:Pro(不限)</option></select> ';
+    btns+='<button class="sm" data-act="force" data-on="'+(a.force_image?'1':'0')+'" title="强制参与生图轮询:忽略本地额度与风控挡板,每次生图都会试它">'+(a.force_image?'生图:强制':'生图:自动')+'</button> ';
     btns+='<button class="sm" data-act="token">更新 token</button> <button class="sm" data-act="thaw" title="清冷却、当天生图计数、风控日限额与额度用完标记,立刻放回轮询">解冻</button> <button class="sm danger" data-act="del">删除</button>';
+    var forceTag=a.force_image?' <span class="tag t-warn" title="强制参与生图,忽略本地额度与风控挡板">强制生图</span>':'';
     var plan=a.plan?' <span class="tag t-dim">'+esc(a.plan)+'</span>':'';
     var imgTag=a.image_limit>0
       ?' <span class="tag '+(a.image_left===0?'t-dim':'t-ok')+'" title="上游每日生图额度;用完只在生图里跳过,合成照常">生图 '+(a.image_left||0)+'/'+a.image_limit+'</span>'
@@ -582,7 +584,7 @@ function renderAccounts(){
     var cool=a.cooldown_seconds>0?' <span class="tag t-warn" title="上游限流冷却中,到期自动恢复;也可以点「解冻」立刻解除">冷却 '+fmtDur(a.cooldown_seconds)+'</span>':'';
     var risk=a.image_blocked_seconds>0?' <span class="tag t-err" title="上游 RISK_DAILY_LIMIT 风控日限额,UTC 次日 0 点(北京 08:00)自动解除;「解冻」可强制重试">风控限额 '+fmtDur(a.image_blocked_seconds)+'</span>':'';
     return '<tr data-name="'+esc(a.name)+'"><td><b>'+esc(a.name)+'</b></td><td>'+esc(a.email)+'</td>'+
-      '<td>'+statusTag(a)+plan+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+imgTag+cool+risk+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
+      '<td>'+statusTag(a)+plan+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+imgTag+cool+risk+forceTag+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
       '<td>'+balanceCell(a)+'</td><td style="white-space:nowrap">'+btns+'</td></tr>';
   }).join('');
 }
@@ -608,8 +610,14 @@ function fmtCredit(p){
 $('accTable').onclick=function(e){
   var b=e.target.closest('button[data-act]'); if(!b) return;
   var name=b.closest('tr').dataset.name, act=b.dataset.act;
-  if(act==='del') delAccount(name); else if(act==='token') openToken(name); else if(act==='remote') openRemote(name); else if(act==='thaw') thawAccount(name); else loginAccount(name,act==='interactive');
+  if(act==='del') delAccount(name); else if(act==='token') openToken(name); else if(act==='remote') openRemote(name); else if(act==='thaw') thawAccount(name); else if(act==='force') toggleForce(name, b.dataset.on!=='1'); else loginAccount(name,act==='interactive');
 };
+function toggleForce(name,on){
+  apiJSON('/api/accounts/'+encodeURIComponent(name),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({force_image:on})})
+    .then(function(){toast(on?'✓ '+name+' 已强制参与生图(忽略额度/风控挡板)':'✓ '+name+' 生图回到自动判断')})
+    .catch(function(e){toast('✗ '+e.message)})
+    .then(loadAll);
+}
 function thawAccount(name){
   apiJSON('/api/accounts/'+encodeURIComponent(name)+'/thaw',{method:'POST'})
     .then(function(){toast('✓ 已解冻 '+name+':冷却/生图计数/风控限额/额度标记已清零')})
