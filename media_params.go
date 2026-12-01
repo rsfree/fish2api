@@ -66,8 +66,12 @@ func buildMediaParams(model, variant, mode string, raw map[string]any, legacyDur
 	if !ok {
 		return nil, fmt.Errorf("模型 %s 没有参数档位表(见 /api/web/media/schema),换一个模型", model)
 	}
+	// 图像模型的「有图编辑」是独立变体 edit,但档位与计价键跟 t2i 完全一致
+	// (model_defs 里每个图像模型都同时有 edit/t2i 两个变体,roles 只有 edit 带 ref)。
 	if variant != "" && def.Variant != "" && variant != def.Variant {
-		return nil, fmt.Errorf("模型 %s 只支持 variant=%s,收到 %s", model, def.Variant, variant)
+		if !(def.Mode == "image" && def.Variant == "t2i" && variant == "edit") {
+			return nil, fmt.Errorf("模型 %s 只支持 variant=%s,收到 %s", model, def.Variant, variant)
+		}
 	}
 	if mode != "" && def.Mode != "" && mode != def.Mode {
 		return nil, fmt.Errorf("模型 %s 的 mode 是 %s,收到 %s", model, def.Mode, mode)

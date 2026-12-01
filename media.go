@@ -80,6 +80,7 @@ type mediaPriceBody struct {
 	Mode       string         `json:"mode"` // image | video
 	Count      int            `json:"count"`
 	Params     map[string]any `json:"params"`
+	RefImages  []refImage     `json:"refImages,omitempty"` // 图生图/多图生图:上传后的 objectKey 列表
 }
 
 // mediaPrice 计价:credits 与 pricingVersion 是下单必带(expectedCredits/pricingVersion)。
@@ -112,6 +113,8 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		Prompt      string         `json:"prompt"`
 		Wait        int            `json:"wait"`
 		DurationSec int            `json:"durationSec"` // 兼容旧调用方:params 里没写 duration 时用它
+		Image       imageRefs      `json:"image"`       // 图生图/多图生图:URL / data URI / 裸 base64,保序
+		Mask        string         `json:"mask"`        // 上游没有 mask 语义,收到就 400
 	}
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
@@ -139,17 +142,36 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, fmt.Sprintf("模型 %s 单次最多 %d 张", in.Model, def.MaxCount))
 		return
 	}
+	// mask 带像素语义:上游没有这条能力,按「实现不了就 400」处理,不能静默丢弃。
+	if strings.TrimSpace(in.Mask) != "" {
+		fail(w, 400, "mask unsupported by upstream:fish.audio 图像接口没有 mask 语义,请用 image 做整图编辑")
+		return
+	}
+	// 有图必须走 edit 变体 —— 否则上游按 t2i 出图,参考图等于没给。
+	// 变体要在 buildMediaParams 之前定下来:部分模型族的档位键与变体相关。
+	if len(in.Image) > 0 && in.Variant != "edit" {
+		if in.Variant != "" && in.Variant != "t2i" {
+			fail(w, 400, "带 image 时 variant 只能是 edit,收到 "+in.Variant)
+			return
+		}
+		in.Variant = "edit"
+	}
+	// 载体先解码成字节(一次),换号时只重传不重下。
+	explicit := r.Header.Get("X-Account") != "" || r.URL.Query().Get("account") != ""
+	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
+	defer cancel()
+	blobs, err := decodeRefImages(ctx, in.Image)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
 	// 面板档位 → 上游 params:各模型族的键名/像素串不一样,统一在这里折算
 	params, err := buildMediaParams(in.Model, in.Variant, in.Mode, in.Params, in.DurationSec)
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
-	// 选号:生图要额外跳过「今天 N 张已用完」的号(非会员免费档 3 张/天)。
-	// 显式 X-Account 时按用户指定,不自动换号。
-	explicit := r.Header.Get("X-Account") != "" || r.URL.Query().Get("account") != ""
-	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
-	defer cancel()
+
 	priceBody := mediaPriceBody{ModelID: in.Model, VariantKey: in.Variant, Mode: in.Mode, Count: in.Count, Params: params}
 
 	var groupID string
@@ -178,6 +200,20 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		releaseOnce := sync.OnceFunc(release)
+
+		// 0) 参考图上传:objectKey 与账号绑定,换号必须重传,所以放在选号之后。
+		var refs []refImage
+		if len(blobs) > 0 {
+			rctx, rcancel := refCtx(ctx)
+			refs, err = uploadRefBlobs(rctx, cred, blobs)
+			rcancel()
+			if err != nil {
+				releaseOnce()
+				fail(w, 502, "参考图上传失败: "+err.Error())
+				return
+			}
+			priceBody.RefImages = refs
+		}
 
 		// 1) 计价(上游要求下单时带 expectedCredits 与 pricingVersion 锁价)
 		status, pb, err := mediaPrice(ctx, cred, priceBody)
@@ -208,6 +244,9 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			"clientRequestId": uuid.NewString(),
 			"expectedCredits": price.Credits,
 			"pricingVersion":  price.PricingVersion,
+		}
+		if len(refs) > 0 {
+			genBody["refImages"] = refs
 		}
 		payload, _ := json.Marshal(genBody)
 		resp, err := upRequest(ctx, cred, "POST", "/tools/image-video/generate", webHeaders(cred), payload)
@@ -680,6 +719,8 @@ type openAIImageRequest struct {
 	Size           string        `json:"size"`
 	Quality        string        `json:"quality"`
 	ResponseFormat string        `json:"response_format"`
+	Image          imageRefs     `json:"image"` // string | string[]:URL / data URI / 裸 base64,保序
+	Mask           string        `json:"mask"`  // 上游无 mask 语义,收到即 400
 	ExtraFields    fishImageOpts `json:"extra_fields"`
 	fishImageOpts
 }
@@ -697,11 +738,23 @@ func (in openAIImageRequest) nativeBody(wait int) []byte {
 	}
 	maps.Copy(params, in.Params)
 	maps.Copy(params, in.ExtraFields.Params)
-	body, _ := json.Marshal(map[string]any{
-		"model": strings.TrimPrefix(cmp.Or(in.Model, "nano-banana"), "fish-"), "variant": "t2i", "mode": "image",
+	out := map[string]any{
+		"model": strings.TrimPrefix(cmp.Or(in.Model, "nano-banana"), "fish-"), "variant": in.variantKey(), "mode": "image",
 		"count": max(in.N, 1), "params": params, "prompt": in.Prompt, "wait": wait,
-	})
+	}
+	if len(in.Image) > 0 {
+		out["image"] = []string(in.Image)
+	}
+	body, _ := json.Marshal(out)
 	return body
+}
+
+// variantKey 有图走 edit、无图走 t2i —— 上游按变体选执行分支,给错等于丢参考图。
+func (in openAIImageRequest) variantKey() string {
+	if len(in.Image) > 0 {
+		return "edit"
+	}
+	return "t2i"
 }
 
 // handleOpenAIImages POST /v1/images/generations:OpenAI 格式的文生图。内部走 /api/web/media 同一套
@@ -711,6 +764,10 @@ func handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	var in openAIImageRequest
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(in.Mask) != "" {
+		fail(w, 400, "mask unsupported by upstream:fish.audio 图像接口没有 mask 语义,请改用 image 整图编辑")
 		return
 	}
 	body := in.nativeBody(240)
@@ -788,6 +845,10 @@ func handleAsyncImageCreate(w http.ResponseWriter, r *http.Request) {
 	// 异步结果要被反复轮询,只交付 URL;b64 无法兑现,零成本拒单比默默忽略诚实
 	if in.ResponseFormat == "b64_json" {
 		fail(w, 400, "异步入口只交付 URL(没有 b64_json):去掉 response_format,或改用同步的 /v1/images/generations")
+		return
+	}
+	if strings.TrimSpace(in.Mask) != "" {
+		fail(w, 400, "mask unsupported by upstream:fish.audio 图像接口没有 mask 语义,请改用 image 整图编辑")
 		return
 	}
 	rec := httptest.NewRecorder()

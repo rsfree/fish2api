@@ -68,6 +68,7 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 | `RECAPTCHA_KEEPWARM` ✎ | `0` | `1` = 快到期就自动换新，合成永远不用等验证；代价是更频繁地请求 Google。 |
 | `REQUEST_LOG_MAX` ✎ | `5000` | 请求记录保留条数，`0` 不再记录。 |
 | `REQUEST_LOG_TEXT` ✎ | `1` | `0` = 请求记录只记字数，不记文字内容（默认记前 200 字）。 |
+| `MAX_REQUEST_BODY_MB` ✎ | `64` | 单次请求体上限（MiB）。参考图走 base64 会膨胀 4/3，图生图常见 30–50MB；**要 ≥ nginx 的 `client_max_body_size`**，超限回 `413`。 |
 | `FISH_API_KEY` ✎ | 无 | 官方 API key，`/api/tts` 用。 |
 | `FISH_WEB_TOKEN` ✎ | 无 | 兜底网页 token：账号库里没有可用账号时用它。 |
 | `MEDIA_SIGN_SECRET` | 从 `ACCESS_KEY` 派生 | 图片/视频签名下载链接用的密钥，一般不用设。 |
@@ -400,6 +401,23 @@ POST /v1/images/generations
 | `quality` | `high` 或 `hd` 时用 2K，其他用 1K；模型没有该档位时自动吸附到最近的合法档。 |
 | `response_format` | `url`（默认）或 `b64_json`。 |
 | `extra_fields` | Fish 档位：`aspect_ratio`、`image_size`（`1K`/`2K`/`4K` 档位，或 `1088x608` 像素串）、`params`（其他档位键）。优先于上面的 `size` / `quality`；**不认识的键直接 400**，不会静默丢弃。直接调本服务时放顶层也行；**经 new-api 转发时只有 `extra_fields` 会原样保留**。 |
+| `image` | 参考图，`string` 或 `string[]`。三种载体：`http(s)` URL、`data:image/png;base64,…`、裸 base64。多图**保序**，最多 8 张、单张 20 MiB。带 `image` 自动走上游 `edit` 变体（无图仍 `t2i`）。 |
+| `mask` | **不支持**（上游没有 mask 语义），带非空值直接 400，不会静默丢弃。 |
+
+图生图 / 多图生图与文生图是**同一个端点**，只靠 `image` 区分：
+
+```json
+{"model": "fish-seedream-5-0", "prompt": "把背景换成纯蓝", "image": ["https://example.com/a.png"]}
+{"model": "fish-seedream-5-0", "prompt": "把两张图的人物放同一张", "image": ["data:image/png;base64,…", "iVBORw0KGgo…"]}
+```
+
+参考图先用 `/task/upload-url`（`purpose=media_ref_image`）传成上游 `object_key`，再以
+`refImages:[{id,role:"ref",objectKey}]` 随计价和下单一起发；`objectKey` 与账号绑定，
+**换号会自动重传**。载体字节按 mime 嗅探校验，非图片直接 400。
+
+> ⚠️ 上游各模型族的 edit 支持不一致：`seedream-5-0` / `seedream-4-5` 实测可用；
+> `nano-banana-2-1` 的 edit 会被上游 `enqueue_failed` 拒（网关原样上报，不吞错）。
+> 请求体超过 `MAX_REQUEST_BODY_MB`（默认 64）回 **413**，不会误报成 JSON 解析失败。
 
 同步等出图（约 1 分钟，最多 4 分钟），返回：
 

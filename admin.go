@@ -13,6 +13,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -222,16 +223,29 @@ func recOf(r *http.Request) *reqRecord {
 var defaultModel = map[string]string{"web": "drama-3", "openai": "drama-3", "api": "s2.1-pro"} // 和各入口不传模型时的默认值一致
 
 // logged 包住合成接口,把每次调用记进请求记录:谁调的、参数、结果、耗时。
+// 请求体先整段读出来(上限 MAX_REQUEST_BODY_MB):超限直接 413,并把「读断了」和
+// 「JSON 写错了」分开报 —— 以前两者都回 400「不是合法 JSON」,图生图的大 body 全被误判。
 func logged(ep string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		limit := maxRequestBody()
+		var body []byte
+		if r.Body != nil {
+			body, _ = io.ReadAll(io.LimitReader(r.Body, limit+1))
+		}
+		tooLarge := int64(len(body)) > limit
+		if tooLarge {
+			body = body[:limit]
+		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
+
 		var in struct {
 			Text, Input, Prompt, Voice, Backend, Model, Format string
 			VoiceID                                            any    `json:"voice_id"`
 			ResponseFormat                                     string `json:"response_format"`
 		}
-		_ = json.Unmarshal(body, &in)
+		if !tooLarge {
+			_ = json.Unmarshal(body, &in)
+		}
 		text := cmp.Or(in.Text, in.Input, in.Prompt)
 		key, _ := r.Context().Value(callerCtx{}).(string)
 		rec := &reqRecord{
@@ -244,7 +258,12 @@ func logged(ep string, h http.HandlerFunc) http.HandlerFunc {
 			rec.Text = cut(text, 200)
 		}
 		rw := &recWriter{ResponseWriter: w, status: 200}
-		h(rw, r.WithContext(context.WithValue(r.Context(), recCtx{}, rec)))
+		if tooLarge {
+			fail(rw, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("请求体超过 %d MiB 上限(MAX_REQUEST_BODY_MB):参考图请压到上限内,或改用 image 只传 URL", limit>>20))
+		} else {
+			h(rw, r.WithContext(context.WithValue(r.Context(), recCtx{}, rec)))
+		}
 		rec.Status, rec.Bytes, rec.Ms = rw.status, rw.n, time.Now().UnixMilli()-rec.T
 		rec.Cache = rw.Header().Get("X-Cache") == "HIT"
 		if rec.Status >= 400 {

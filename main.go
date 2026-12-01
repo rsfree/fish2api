@@ -182,8 +182,21 @@ func pushOnce(name string, body []byte) error {
 }
 
 // readJSON 解析请求体(最多 4MB)到 v;v 里预先填好的字段就是默认值,请求里给了才覆盖。
+// maxRequestBody 单次请求体上限,默认 64 MiB(与 nginx 的 client_max_body_size 对齐)。
+// 参考图走 base64 会膨胀 4/3,30–50MB 的图生图请求是正常体积,不能按文本请求的 4MB 卡。
+func maxRequestBody() int64 {
+	mb := envInt("MAX_REQUEST_BODY_MB", 64)
+	if mb < 1 {
+		mb = 1
+	}
+	if mb > 512 {
+		mb = 512
+	}
+	return int64(mb) << 20
+}
+
 func readJSON(r *http.Request, v any) error {
-	return json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(v)
+	return json.NewDecoder(io.LimitReader(r.Body, maxRequestBody())).Decode(v)
 }
 
 // upRequest 发一次上游请求。cred 决定走哪个出口：账号绑定后强制走它自己的 IP，
