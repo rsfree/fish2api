@@ -166,12 +166,12 @@ func TestStickyAccountSelection(t *testing.T) {
 		{Name: "b", Token: "tok-b", Status: "ok"},
 	}
 
-	first, err := s.PickFor("caller-1", "", true, false)
+	first, err := s.PickFor("caller-1", "", true, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 10 {
-		c, err := s.PickFor("caller-1", "", true, false)
+		c, err := s.PickFor("caller-1", "", true, false, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +182,7 @@ func TestStickyAccountSelection(t *testing.T) {
 
 	// 账号失效后必须能切走,不能把请求困在死号上
 	s.Invalidate(first.Account.Name, "test")
-	next, err := s.PickFor("caller-1", "", true, false)
+	next, err := s.PickFor("caller-1", "", true, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestStickyExpires(t *testing.T) {
 		{Name: "b", Token: "tok-b", Status: "ok"},
 	}
 	s.sticky["k"] = stickyPick{name: "a", until: time.Now().Add(-time.Second)}
-	if _, err := s.PickFor("k", "", true, false); err != nil {
+	if _, err := s.PickFor("k", "", true, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	if v := s.sticky["k"]; !v.until.After(time.Now()) {

@@ -603,11 +603,14 @@ function renderAccounts(){
     var imgTag=a.image_limit>0
       ?' <span class="tag '+(a.image_left===0?'t-dim':'t-ok')+'" title="上游每日生图额度;用完只在生图里跳过,合成照常">生图 '+(a.image_left||0)+'/'+a.image_limit+'</span>'
       :' <span class="tag t-ok" title="上游 dailyImage.limit=null,会员不限每日张数">生图不限</span>';
-    var cool=a.cooldown_seconds>0?' <span class="tag t-warn" title="上游限流冷却中,到期自动恢复;也可以点「解冻」立刻解除">冷却 '+fmtDur(a.cooldown_seconds)+'</span>':'';
+    var cool=a.cooldown_seconds>0?' <span class="tag t-warn" title="账号级冷却:所有能力一起停(只在号本身不能用时才该出现),到期自动恢复;也可以点「解冻」立刻解除">账号冷却 '+fmtDur(a.cooldown_seconds)+'</span>':'';
+    var mc=(a.model_cooldowns||[]).map(function(c){
+      return ' <span class="tag t-warn" title="按模型隔离的冷却:只挡「'+esc(c.label)+'」,同一账号的其他模型与其他能力(合成/生图/克隆)照常可用;到期自动恢复,点「解冻」可立刻清">'+esc(c.label)+' 冷却 '+fmtDur(c.seconds)+'</span>';
+    }).join('');
     var qTag=a.quarantine?' <span class="tag t-err" title="人工隔离:不进轮询；token/密码/profile 都保留，点「放回」恢复">已隔离</span>':'';
     var risk=a.image_blocked_seconds>0?' <span class="tag t-err" title="上游 RISK_DAILY_LIMIT 风控日限额,UTC 次日 0 点(北京 08:00)自动解除;「解冻」可强制重试">风控限额 '+fmtDur(a.image_blocked_seconds)+'</span>':'';
     return '<tr data-name="'+esc(a.name)+'"><td><b>'+esc(a.name)+'</b></td><td>'+esc(a.email)+'</td>'+
-      '<td>'+statusTag(a)+plan+qTag+egTag+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+imgTag+cool+risk+forceTag+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
+      '<td>'+statusTag(a)+plan+qTag+egTag+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+imgTag+cool+mc+risk+forceTag+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
       '<td>'+balanceCell(a)+'</td><td style="white-space:nowrap">'+btns+'</td></tr>';
   }).join('');
 }
@@ -658,7 +661,7 @@ function toggleForce(name,on){
 }
 function thawAccount(name){
   apiJSON('/api/accounts/'+encodeURIComponent(name)+'/thaw',{method:'POST'})
-    .then(function(){toast('✓ 已解冻 '+name+':冷却/生图计数/风控限额/额度标记已清零')})
+    .then(function(){toast('✓ 已解冻 '+name+':账号与各模型的冷却、生图计数、风控限额、额度标记已清零')})
     .catch(function(e){toast('✗ '+e.message)})
     .then(loadAll);
 }
@@ -1246,8 +1249,8 @@ var SETS=[
     ['ACCESS_KEY','管理员密钥','','登录面板用,至少 8 位,保存后马上生效;没设置时谁都能访问','pw']]],
   ['账号与 token',[
     ['TOKEN_VERIFY_INTERVAL_SECONDS','token 验证间隔(秒)','600','多久向 fish 确认一次 token 还能用,失效的提前踢掉'],
-    ['ACCOUNT_COOLDOWN_SECONDS','失败冷却(秒)','30','账号被 fish 限流后冷却的基数,连续 429 翻倍,封顶见下一项'],
-    ['ACCOUNT_COOLDOWN_MAX_SECONDS','冷却封顶(秒)','300','本地指数退避最多这么久;上游 Retry-After 更长时仍按上游'],
+    ['ACCOUNT_COOLDOWN_SECONDS','失败冷却(秒)','30','某个模型的请求被 fish 限流后,只冷却那一个模型的基数(同号的其他模型/能力照常可用);连续 429 翻倍,封顶见下一项'],
+    ['ACCOUNT_COOLDOWN_MAX_SECONDS','冷却封顶(秒)','300','按模型的指数退避最多这么久;上游 Retry-After 更长时仍按上游'],
     ['IMAGE_DAILY_LIMIT','免费号生图兜底(张/天)','3','实际上限以上游 entitlements 为准;会员 dailyImage.limit=null,不受此项限制'],
     ['MEMBER_IMAGE_DAILY_LIMIT','会员号生图上限(张/天)','0','0 = 不限(上游会员额度就是 null);填正数给会员号加一道软上限']]],
   ['结果缓存',[

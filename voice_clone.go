@@ -582,7 +582,7 @@ func prepareCloneVoice(w http.ResponseWriter, r *http.Request, in *webTTSRequest
 		fail(w, 400, "当前部署开启了 CLONE_REQUIRE_CONSENT：audio_url/voice 克隆需要 consent=true，或 voice 用 clone:<url>")
 		return false
 	}
-	cred, err := resolveCred(r, true, false)
+	cred, err := resolveWebCredFor(r, cloneCoolKey)
 	if err != nil {
 		failCredErr(w, err)
 		return false

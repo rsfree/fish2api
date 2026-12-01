@@ -340,14 +340,25 @@ func apiKeyHeaders(r *http.Request) map[string]string {
 }
 
 // resolveWebCred 网页 JWT 来源:X-Fish-Web-Token > 账号库(X-Account / ?account= 指定,否则轮询)> FISH_WEB_TOKEN。
-func resolveWebCred(r *http.Request) (*WebCred, error) { return resolveCred(r, false, false) }
+// 只读查询用:不受模型级冷却影响(查余额/任务状态不该被"生图刚被限流"挡住)。
+func resolveWebCred(r *http.Request) (*WebCred, error) { return resolveCred(r, false, false, "") }
 
-// resolveWebCredImage 给生图用:除了跳过额度用完的号,还要跳过「今天 3 张已用完」的号。
-func resolveWebCredImage(r *http.Request) (*WebCred, error) { return resolveCred(r, true, true) }
+// resolveWebCredFor 花套餐额度的请求(合成/克隆),按 key 隔离冷却:
+// 只有该 key 正在冷却的号会被跳过,别的模型/能力照常轮询。
+func resolveWebCredFor(r *http.Request, key string) (*WebCred, error) {
+	return resolveCred(r, true, false, key)
+}
+
+// resolveWebCredImage 给生图/生视频用:除了跳过额度用完的号,还要跳过「今天 3 张已用完」
+// 以及「这个模型正在冷却」的号。
+func resolveWebCredImage(r *http.Request, key string) (*WebCred, error) {
+	return resolveCred(r, true, true, key)
+}
 
 // resolveCred 同上;spend=true 是花套餐额度的请求,轮询时跳过额度用完的账号;
-// image=true 再叠加生图的每日限额过滤(见 Account.imageLeft)。
-func resolveCred(r *http.Request, spend, image bool) (*WebCred, error) {
+// image=true 再叠加生图的每日限额过滤(见 Account.imageLeft);
+// key 是冷却维度(见 ttsCoolKey / mediaCoolKey),空 = 只看账号级冷却。
+func resolveCred(r *http.Request, spend, image bool, key string) (*WebCred, error) {
 	if t := r.Header.Get("X-Fish-Web-Token"); t != "" {
 		return &WebCred{Token: t}, nil
 	}
@@ -360,11 +371,7 @@ func resolveCred(r *http.Request, spend, image bool) (*WebCred, error) {
 	if name == "" && os.Getenv("ACCOUNT_STICKY") != "0" {
 		affinity = affinityOf(r)
 	}
-	if image {
-		cred, err = store.PickFor(affinity, name, true, true)
-	} else {
-		cred, err = store.PickFor(affinity, name, spend, false)
-	}
+	cred, err = store.PickFor(affinity, name, spend, image, key)
 	if err == nil {
 		// 请求记录里记下实际用的账号、出口、身份：出问题时能归因到具体 IP/身份。
 		rec := recOf(r)
@@ -703,9 +710,12 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 		}
 	}
 	cred := in.cred // 带 audio_url 时已在入口处选好号并建/复用了声音，TTS 必须用同一个号
+	// 冷却维度 = 这个 backend。同号在别的模型上被限流不该挡住这次合成，
+	// 反过来这次 429 也只冷却这一个 backend。
+	coolKey := ttsCoolKey(in.Backend)
 	var err error
 	if cred == nil {
-		cred, err = resolveCred(r, true, false)
+		cred, err = resolveWebCredFor(r, coolKey)
 		if err != nil {
 			failCredErr(w, err)
 			return
@@ -740,7 +750,7 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 		store.Save() // 不存的话,重启后死 token 又从文件里读回来、又被当成可用
 		recOf(r).Account = ""
 		logf("账号 %s 的 token 已失效,已转后台重登", name)
-		alt, aerr := resolveCred(r, true, false)
+		alt, aerr := resolveWebCredFor(r, coolKey)
 		if aerr != nil || alt.Token == cred.Token {
 			failRetry(w, http.StatusUnauthorized,
 				"账号 "+name+" 的 token 已失效,已转后台重登;稍后重试,或用 X-Account 指定其他账号", 5*time.Second)
@@ -761,8 +771,12 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 		return
 	}
 	if cred.Account != nil && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
-		d := store.Penalize(cred.Account.Name, retryAfter(resp), resp.StatusCode == http.StatusTooManyRequests)
-		logf("账号 %s 上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, d)
+		// 只冷却这个 backend:上游的限流是按模型算的,账号级一刀切会把还能生图/
+		// 用别的模型合成的号一起踢出池子。
+		d := store.PenalizeFor(cred.Account.Name, coolKey, retryAfter(resp),
+			resp.StatusCode == http.StatusTooManyRequests, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		logf("账号 %s 在「%s」上被上游 %d 限流,冷却 %s 后再轮到它(其他模型不受影响)",
+			cred.Account.Name, coolLabel(coolKey), resp.StatusCode, d)
 	}
 	if cred.Account != nil && resp.StatusCode == 402 { // 额度用完:轮询先跳过它,余额涨回来(下个月发额度或充了值)自动放回,见 RefreshLoop
 		bal, _ := packageBalance(cred)
@@ -770,7 +784,7 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 		logf("账号 %s 额度用完(还剩 %.0f),轮询先跳过它,余额涨回来自动放回", cred.Account.Name, bal)
 	}
 	if cred.Account != nil && resp.StatusCode == http.StatusOK {
-		store.Success(cred.Account.Name)
+		store.SuccessFor(cred.Account.Name, coolKey)
 	}
 	if id := resp.Header.Get("task-id"); id != "" {
 		w.Header().Set("X-Task-Id", id)
@@ -879,7 +893,7 @@ func handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 	in.Metadata.applyTo(&req)
 	in.Provider.Options.Fish.applyTo(&req)
 	if audioURL != "" {
-		cred, err := resolveCred(r, true, false)
+		cred, err := resolveWebCredFor(r, cloneCoolKey)
 		if err != nil {
 			failCredErr(w, err)
 			return

@@ -173,6 +173,8 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	priceBody := mediaPriceBody{ModelID: in.Model, VariantKey: in.Variant, Mode: in.Mode, Count: in.Count, Params: params}
+	// 冷却维度 = 这个模型。生图被限流只冷却生图这一个模型,TTS 与其他生图模型都照常。
+	coolKey := mediaCoolKey(in.Mode, in.Model)
 
 	var groupID string
 	var cred *WebCred
@@ -183,7 +185,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		var err error
-		cred, err = resolveWebCredImage(r)
+		cred, err = resolveWebCredImage(r, coolKey)
 		if err != nil {
 			if attempt == 0 { // 一个可用号都没有:沿用合成路径的 401 语义
 				failCredErr(w, err)
@@ -295,10 +297,13 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			}
 			store.Save()
 		}
-		// 限流与故障:按连续失败次数指数退避,并优先听上游 Retry-After。
+		// 限流与故障:只冷却这个模型(按连续失败次数指数退避,并优先听上游 Retry-After)。
+		// 账号级冷却会让"不能生图"连带停掉 TTS,所以这里按模型记账。
 		if cred.Account != nil && !quota && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
-			d := store.Penalize(cred.Account.Name, retryAfter(resp), resp.StatusCode == http.StatusTooManyRequests)
-			logf("账号 %s 生图上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, d)
+			d := store.PenalizeFor(cred.Account.Name, coolKey, retryAfter(resp),
+				resp.StatusCode == http.StatusTooManyRequests, cmp.Or(ue.Code, fmt.Sprintf("HTTP %d", resp.StatusCode)))
+			logf("账号 %s 在「%s」上被上游 %d 限流,冷却 %s 后再轮到它(其他模型/合成不受影响)",
+				cred.Account.Name, coolLabel(coolKey), resp.StatusCode, d)
 		}
 		if cred.Account != nil && resp.StatusCode == 402 {
 			if bal, ok := packageBalance(cred); ok {
@@ -319,7 +324,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			if cred.Account != nil { // 记账:每号每天的免费生图额度有限;顺手记下任务归属,轮询才能问回同一个号
 				setGroupOwner(groupID, cred.Account.Name)
 				store.NoteImageGenerated(cred.Account.Name, in.Count)
-				store.Success(cred.Account.Name)
+				store.SuccessFor(cred.Account.Name, coolKey)
 				store.Save()
 			}
 			break

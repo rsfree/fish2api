@@ -124,11 +124,137 @@ type Account struct {
 	// P0 实测 11 个免费号是账号维度低分，换 IP 也救不回来；隔离它们，别占新出口。
 	Quarantine    bool      `json:"quarantine,omitempty"`
 	lastAttempt   time.Time // 上次自动登录失败的时间,用于退避
-	cooldownUntil time.Time // 上游 429/5xx 后的冷却截止,轮询期间跳过它
-	failStreak    int       // 连续被上游 429/5xx 的次数,决定指数退避档位;一次成功就清零
-	creditProbe   time.Time // 上次去看它余额有没有恢复的时间
-	loginHour     int64     // 自动重登计数的自然小时(unix/3600);跨小时归零
-	loginCount    int       // 本小时已尝试的自动重登次数,防止登录接口被反复打
+	cooldownUntil time.Time // 账号级冷却:所有能力一起停。只有账号本身失效才该用,日常 429/5xx 走 modelCool
+	failStreak    int       // 账号级连续失败次数,决定指数退避档位;一次成功就清零
+	// modelCool 按「能力/模型」维度记的冷却(键见 ttsCoolKey / mediaCoolKey)。
+	// 这是 429/5xx 的默认落点:上游对某个模型的限流不该把一个还能做别的事的号
+	// 整个踢出池子 —— 不能生图,不影响 TTS。
+	modelCool   map[string]*modelCool
+	creditProbe time.Time // 上次去看它余额有没有恢复的时间
+	loginHour   int64     // 自动重登计数的自然小时(unix/3600);跨小时归零
+	loginCount  int       // 本小时已尝试的自动重登次数,防止登录接口被反复打
+}
+
+// modelCool 一个能力/模型维度上的冷却,与账号级 cooldownUntil 正交。
+type modelCool struct {
+	until  time.Time // 该维度的冷却截止
+	reason string    // 触发原因,面板直接展示
+	streak int       // 该维度连续 429 的次数,决定指数退避档位;一次成功清零
+}
+
+// ---------------------------------------------------------------- 冷却维度
+
+// ttsBackends 网页 /task 认的合成 backend(见 handleModels)。新增模型记得补这里。
+// 目的不是校验(上游会自己拒),而是给冷却键一个封闭的键空间:客户端随手传的
+// backend 名不能让冷却表长出无数条目。
+var ttsBackends = map[string]bool{"drama-3": true, "s2.1-pro": true, "s2-pro": true, "s1": true}
+
+// ttsCoolKey 合成按 backend(真实模型)分档:账号在 drama-3 上被限流,
+// s2.1-pro 仍可单独试一次,不像账号级冷却那样一刀切。
+func ttsCoolKey(backend string) string {
+	b := cmp.Or(backend, "drama-3")
+	if !ttsBackends[b] {
+		b = "other"
+	}
+	return "tts:" + b
+}
+
+// mediaCoolKey 生图/生视频的冷却键:同一账号下每个模型独立计时。
+func mediaCoolKey(mode, model string) string {
+	mode = cmp.Or(mode, "image")
+	if model == "" {
+		return mode
+	}
+	return mode + ":" + model
+}
+
+// cloneCoolKey 声音克隆:走的是 /model 与克隆接口,和合成/生图的额度都不是一回事。
+const cloneCoolKey = "clone"
+
+// coolLabel 把冷却键写成面板与错误文案里能直接看的中文。
+func coolLabel(key string) string {
+	switch key {
+	case "":
+		return "账号"
+	case cloneCoolKey:
+		return "克隆声音"
+	}
+	capability, model, ok := strings.Cut(key, ":")
+	if !ok {
+		capability, model = key, ""
+	}
+	if model == "other" { // ttsCoolKey 对未知 backend 的归并档
+		model = "(其他模型)"
+	}
+	name := cmp.Or(map[string]string{"tts": "合成", "image": "生图", "video": "生视频"}[capability], capability)
+	if model == "" {
+		return name
+	}
+	return name + " " + model
+}
+
+// coolingFor 该维度现在是否在冷却。空 key 只判账号级。
+func (a *Account) coolingFor(key string, now time.Time) bool {
+	if now.Before(a.cooldownUntil) {
+		return true
+	}
+	if key == "" {
+		return false
+	}
+	c := a.modelCool[key]
+	return c != nil && now.Before(c.until)
+}
+
+// cooldownExpiry 该维度要到什么时候才恢复;零值 = 现在就能用。
+// 账号级与该维度同时冷却时取较晚的那个:两个都得等到期。
+func (a *Account) cooldownExpiry(key string, now time.Time) time.Time {
+	var t time.Time
+	if now.Before(a.cooldownUntil) {
+		t = a.cooldownUntil
+	}
+	if key == "" {
+		return t
+	}
+	if c := a.modelCool[key]; c != nil && now.Before(c.until) && (t.IsZero() || c.until.After(t)) {
+		t = c.until
+	}
+	return t
+}
+
+// pruneModelCoolLocked 删掉已过期的维度冷却(需持锁)。
+// 过期即删的副作用是退避档位一起归零 —— 正是想要的:隔了一天再被限流,从最短档重来。
+func (a *Account) pruneModelCoolLocked(now time.Time) {
+	for k, c := range a.modelCool {
+		if c == nil || !now.Before(c.until) {
+			delete(a.modelCool, k)
+		}
+	}
+	if len(a.modelCool) == 0 {
+		a.modelCool = nil
+	}
+}
+
+// modelCoolViews 面板用的维度冷却视图(需持锁);按 key 稳定排序,方便对着日志看。
+func (a *Account) modelCoolViews(now time.Time) []map[string]any {
+	if len(a.modelCool) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(a.modelCool))
+	for k, c := range a.modelCool {
+		if c == nil || !now.Before(c.until) {
+			continue
+		}
+		out = append(out, map[string]any{
+			"key":     k,
+			"label":   coolLabel(k),
+			"seconds": max(0, int(time.Until(c.until).Seconds())),
+			"reason":  c.reason,
+		})
+	}
+	slices.SortFunc(out, func(x, y map[string]any) int {
+		return strings.Compare(x["key"].(string), y["key"].(string))
+	})
+	return out
 }
 
 // WebCred 一次请求用的网页凭证快照;Account 非 nil 表示来自账号库(上游 401 时可重登)。
@@ -454,26 +580,51 @@ func (s *AccountStore) BlockImageToday(name string) time.Time {
 	return a.ImageBlockedUntil
 }
 
-// Penalize 上游 429/5xx 后给账号加冷却:以 ACCOUNT_COOLDOWN_SECONDS 为基数,连续 429 按 2 倍指数退避,
-// 本地退避封顶 ACCOUNT_COOLDOWN_MAX_SECONDS(默认 300s);上游给了 Retry-After 就至少等那么久。
-// 5xx 不升级档位(那是上游故障,不是这个账号被限流),只按当前档位冷却。
-// 同时解除所有绑定到这个号的调用方,下次请求自然会换号。返回实际冷却时长。
-//
-// 注意:日配额类错误(FREE_IMAGE_DAILY_LIMIT_REACHED / RISK_DAILY_LIMIT)不该走这里 ——
-// 当天不会恢复,冷却只会把一个还能做 TTS 的号也踢出池子。调用方应先判掉(见 media.go)。
+// Penalize 账号级冷却:所有能力一起停。只在"这个号本身不能用了"时才用;
+// 上游对某个模型的 429/5xx 请走 PenalizeFor —— 那才是日常路径。
 func (s *AccountStore) Penalize(name string, upstream time.Duration, escalate bool) time.Duration {
+	return s.penalize(name, "", upstream, escalate, "")
+}
+
+// PenalizeFor 只冷却某个能力/模型(键见 ttsCoolKey / mediaCoolKey),其余维度照常可选。
+// 语义与 Penalize 一致:基数 ACCOUNT_COOLDOWN_SECONDS,连续 429 指数退避、5xx 不升级档位,
+// 上游 Retry-After 是下限,本地封顶 ACCOUNT_COOLDOWN_MAX_SECONDS / 24h。
+// reason 只用于面板展示,可以给上游状态码或错误码。
+func (s *AccountStore) PenalizeFor(name, key string, upstream time.Duration, escalate bool, reason string) time.Duration {
+	return s.penalize(name, key, upstream, escalate, reason)
+}
+
+func (s *AccountStore) penalize(name, key string, upstream time.Duration, escalate bool, reason string) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.find(name)
 	if a == nil {
 		return 0
 	}
-	if escalate && a.failStreak < 6 {
-		a.failStreak++
-	}
+	now := time.Now()
 	ceiling := accountCooldownMax()
 	d := accountCooldown()
-	for i := 1; i < a.failStreak; i++ {
+
+	// 选定要记在哪一档:空 key 是账号级,其余是对应模型自己的台账。
+	until, streak := &a.cooldownUntil, &a.failStreak
+	var cool *modelCool
+	if key != "" {
+		a.pruneModelCoolLocked(now) // 上一轮冷却若已过期,档位随之归零,这次从最短档重来
+		if a.modelCool == nil {
+			a.modelCool = map[string]*modelCool{}
+		}
+		if cool = a.modelCool[key]; cool == nil {
+			cool = &modelCool{}
+			a.modelCool[key] = cool
+		}
+		until, streak = &cool.until, &cool.streak
+		cool.reason = reason
+	}
+
+	if escalate && *streak < 6 {
+		*streak = *streak + 1
+	}
+	for i := 1; i < *streak; i++ {
 		d *= 2
 		if d >= ceiling {
 			d = ceiling
@@ -491,19 +642,36 @@ func (s *AccountStore) Penalize(name string, upstream time.Duration, escalate bo
 	if d > 24*time.Hour { // 兜底,防止异常的超长 Retry-After 把账号停死
 		d = 24 * time.Hour
 	}
-	a.cooldownUntil = time.Now().Add(d)
-	s.dropStickyLocked(name)
+	*until = now.Add(d)
+	if key == "" {
+		// 账号级冷却要解除所有绑定;模型级不解除 —— 同一个调用方下次换个模型
+		// 仍可留在原号上,选号时会因为 pool 里没有这个号而自动改投(见 pick)。
+		s.dropStickyLocked(name)
+	}
 	return d
 }
 
-// Success 一次成功就把退避档位和冷却清零:账号确实能用,不该继续被轮询跳过。
-func (s *AccountStore) Success(name string) {
+// Success 账号级成功:账号确实能用,账号级冷却、退避档位与所有维度冷却一并清零。
+func (s *AccountStore) Success(name string) { s.success(name, "") }
+
+// SuccessFor 某个维度成功:只清这一档(以及账号级档位),不动其他维度 ——
+// 生图成功不该把"合成正被限流"的记忆抹掉,否则下一次合成还要再撞一次 429。
+func (s *AccountStore) SuccessFor(name, key string) { s.success(name, key) }
+
+func (s *AccountStore) success(name, key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if a := s.find(name); a != nil {
-		a.failStreak = 0
-		a.cooldownUntil = time.Time{}
+	a := s.find(name)
+	if a == nil {
+		return
 	}
+	a.failStreak = 0
+	a.cooldownUntil = time.Time{}
+	if key == "" {
+		a.modelCool = nil
+		return
+	}
+	delete(a.modelCool, key)
 }
 
 // ClearCooldown 手动解除一个账号的冷却与退避档位(面板「清除冷却」)。
@@ -517,10 +685,11 @@ func (s *AccountStore) ClearCooldown(name string) bool {
 	}
 	a.failStreak = 0
 	a.cooldownUntil = time.Time{}
+	a.modelCool = nil
 	return true
 }
 
-// Thaw 手动解冻:清冷却、退避档位、当天生图计数、风控日限额与"额度用完"标记。
+// Thaw 手动解冻:清冷却(账号级 + 所有模型级)、退避档位、当天生图计数、风控日限额与"额度用完"标记。
 // 面板「解冻」用 —— 号池里任何一个"被跳过"的状态都该有一个人工出口。
 func (s *AccountStore) Thaw(name string) bool {
 	s.mu.Lock()
@@ -531,6 +700,7 @@ func (s *AccountStore) Thaw(name string) bool {
 	}
 	a.failStreak = 0
 	a.cooldownUntil = time.Time{}
+	a.modelCool = nil
 	a.ImageDay, a.ImageUsed = "", 0
 	a.ImageBlockedUntil = time.Time{}
 	a.CreditOut = nil
@@ -672,31 +842,39 @@ func (s *AccountStore) egressReady(a *Account) bool {
 var errNoEgressAccount = errors.New("可用账号绑定的出口都不可用，检查出口探针或先解绑")
 
 // Pick 选择账号:指定名字 > 可用账号轮询;spend=true(合成这种花套餐额度的请求)时轮询跳过额度用完的。
-// 返回的是快照,可在锁外使用。
+// 返回的是快照,可在锁外使用。不带冷却维度 key:只受账号级冷却影响。
 func (s *AccountStore) Pick(name string, spend bool) (*WebCred, error) {
-	return s.pick("", name, spend, false)
+	return s.pick("", name, spend, false, "")
 }
 
 // PickImage 给生图用:在 Pick 基础上再跳过「今天免费额度用完」的号。
 // 显式指定 name 时不拦(可能是会员号,额度口径不同,交给上游判)。
 func (s *AccountStore) PickImage(name string) (*WebCred, error) {
-	return s.pick("", name, true, true)
+	return s.pick("", name, true, true, "")
 }
 
-// PickFor 带调用方粘性:同一个 affinity 在 stickyTTL 内固定用同一个号,
-// 只有它不可用/在冷却/被换掉时才重新分配。affinity 为空时退化成纯轮询。
-func (s *AccountStore) PickFor(affinity, name string, spend, image bool) (*WebCred, error) {
-	return s.pick(affinity, name, spend, image)
+// PickFor 带调用方粘性 + 冷却维度:同一个 affinity 在 stickyTTL 内固定用同一个号,
+// 只有它不可用/在该维度冷却/被换掉时才重新分配。key 为空时只看账号级冷却(只读查询用)。
+func (s *AccountStore) PickFor(affinity, name string, spend, image bool, key string) (*WebCred, error) {
+	return s.pick(affinity, name, spend, image, key)
 }
 
 // coolingError 所有账号都在冷却:告诉调用方最早什么时候能恢复,而不是硬挑一个继续打。
-type coolingError struct{ retryAfter time.Duration }
+// key 非空表示挡路的是"这个模型对这个号都限流",而不是整池没号 —— 换模型可能立刻可用。
+type coolingError struct {
+	retryAfter time.Duration
+	key        string
+}
 
 func (e *coolingError) Error() string {
-	if e.retryAfter <= 0 {
-		return "所有账号都在冷却,稍后再试"
+	what := "所有账号都在冷却"
+	if e.key != "" {
+		what = fmt.Sprintf("所有可用账号都在「%s」上冷却(其他模型不受影响)", coolLabel(e.key))
 	}
-	return fmt.Sprintf("所有账号都在冷却,约 %s 后恢复", e.retryAfter.Round(time.Second))
+	if e.retryAfter <= 0 {
+		return what + ",稍后再试"
+	}
+	return fmt.Sprintf("%s,约 %s 后恢复", what, e.retryAfter.Round(time.Second))
 }
 
 // errNoImageQuota 所有可用账号今天的生图额度都已用完。这是当日确定性事实,重试无用,
@@ -719,7 +897,7 @@ func (s *AccountStore) credOf(a *Account) *WebCred {
 	}
 }
 
-func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred, error) {
+func (s *AccountStore) pick(affinity, name string, spend, image bool, key string) (*WebCred, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var a *Account
@@ -755,7 +933,8 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred,
 			quotaOut++
 			continue
 		}
-		if now.Before(x.cooldownUntil) {
+		x.pruneModelCoolLocked(now) // 顺手清过期条目,map 不会只增不减
+		if x.coolingFor(key, now) {
 			cooling = append(cooling, x)
 		} else {
 			pool = append(pool, x)
@@ -764,13 +943,23 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred,
 	if len(pool) == 0 {
 		if len(cooling) > 0 {
 			// 都在冷却就硬挑一个等于冷却形同虚设,还会继续打刚被拒的号;让调用方按 Retry-After 退避。
-			earliest := cooling[0].cooldownUntil
-			for _, x := range cooling[1:] {
-				if x.cooldownUntil.Before(earliest) {
-					earliest = x.cooldownUntil
+			earliest := cooling[0].cooldownExpiry(key, now)
+			// 原因归属:只要有一个号是被账号级冷却挡的,就不能把结论说成"这个模型在冷却"
+			// —— 那种情况下换模型也没用,文案必须让调用方等,而不是换模型重试。
+			onlyAccountLevel := true
+			for _, x := range cooling {
+				if !now.Before(x.cooldownUntil) {
+					onlyAccountLevel = false
+				}
+				if t := x.cooldownExpiry(key, now); t.Before(earliest) {
+					earliest = t
 				}
 			}
-			return nil, &coolingError{retryAfter: time.Until(earliest)}
+			errKey := key
+			if onlyAccountLevel {
+				errKey = ""
+			}
+			return nil, &coolingError{retryAfter: time.Until(earliest), key: errKey}
 		}
 		if egressOut > 0 {
 			return nil, errNoEgressAccount
@@ -854,13 +1043,16 @@ func (s *AccountStore) Views() []map[string]any {
 }
 
 func (s *AccountStore) view(a *Account) map[string]any {
+	now := time.Now()
+	a.pruneModelCoolLocked(now)
 	v := map[string]any{
 		"name": a.Name, "email": a.Email, "has_password": a.Password != "", "provider": a.Provider,
 		"status": a.Status, "usable": s.usable(a), "credit_out": a.CreditOut != nil, "last_error": a.LastError, "user_id": a.UserID,
 		"image_left": a.imageLeft(), "image_limit": a.imageLimit(), // image_limit=0 表示不限(会员)
 		"plan": a.Plan, "plan_override": a.PlanOverride,
 		"force_image":           a.ForceImage,
-		"cooldown_seconds":      max(0, int(time.Until(a.cooldownUntil).Seconds())),
+		"cooldown_seconds":      max(0, int(time.Until(a.cooldownUntil).Seconds())), // 账号级:所有能力一起停
+		"model_cooldowns":       a.modelCoolViews(now),                              // 按模型/能力隔离的冷却
 		"image_blocked_seconds": max(0, int(time.Until(a.ImageBlockedUntil).Seconds())),
 		"team_id":               a.TeamID, "workspace_id": a.WorkspaceID,
 		"expires_at": rfc3339(a.Exp), "last_login": rfc3339(a.LastLogin), "last_check": rfc3339(a.LastCheck),
