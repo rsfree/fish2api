@@ -312,4 +312,63 @@ func TestSpeechAudioURLSynchronous(t *testing.T) {
 		t.Fatalf("TTS 应使用克隆出的 voice_id m1,得到 %q", taskModel)
 	}
 	mu.Unlock()
+
+	// 兼容只暴露 voice 的客户端：clone:<url>，同一 URL 应命中克隆缓存。
+	body2 := fmt.Sprintf(`{"model":"s2.1-pro","input":"同步克隆测试2","voice":%q,"response_format":"mp3"}`, "clone:"+audioSrv.URL+"/v.mp3")
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(body2))
+	req2.Header.Set("Content-Type", "application/json")
+	handleOpenAISpeech(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("voice=clone:<url> 应 200,得到 %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if rec2.Body.String() != "AUDIO-BYTES" {
+		t.Fatalf("voice=clone:<url> 应回音频,得到 %q", rec2.Body.String())
+	}
+	mu.Lock()
+	if creates != 1 {
+		t.Fatalf("同 URL 的 voice=clone 不应重复建声,得到 %d", creates)
+	}
+	mu.Unlock()
+}
+
+func TestVoiceFieldCloneParsing(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantURL  string
+		wantCons bool
+	}{
+		{"clone:https://x/a.mp3", "https://x/a.mp3", true},
+		{"CLONE:http://x/a.mp3", "http://x/a.mp3", true},
+		{"https://x/a.mp3", "https://x/a.mp3", false},
+		{"default", "", false},
+		{"voice-id-1", "", false},
+		{"a,b", "", false},
+		{"", "", false},
+	}
+	for _, c := range cases {
+		u, cons := voiceFieldClone(c.in)
+		if u != c.wantURL || cons != c.wantCons {
+			t.Fatalf("voiceFieldClone(%q) = (%q,%v), want (%q,%v)", c.in, u, cons, c.wantURL, c.wantCons)
+		}
+	}
+}
+
+func TestSpeechVoiceURLRequiresConsent(t *testing.T) {
+	t.Setenv("FISH_WEB_TOKEN", "tok")
+	oldStore := store
+	store = NewAccountStore()
+	t.Cleanup(func() { store = oldStore })
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/audio/speech",
+		strings.NewReader(`{"model":"s2.1-pro","input":"x","voice":"https://example.com/a.mp3"}`))
+	req.Header.Set("Content-Type", "application/json")
+	handleOpenAISpeech(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("voice 裸 URL 缺 consent 应 400,得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "consent") && !strings.Contains(rec.Body.String(), "clone:") {
+		t.Fatalf("错误信息应提示 consent 或 clone:,得到 %s", rec.Body.String())
+	}
 }

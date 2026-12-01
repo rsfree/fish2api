@@ -32,3 +32,12 @@
 | 8 | PASS（public/fast/confirm_rights/cover_image 表单断言） |
 | 同步入口 | PASS（`TestSpeechAudioURLSynchronous`：audio_url → 建声 → `/task` 用 m1 → 音频字节） |
 | 真实同步 E2E | **ENV 阻塞**：本地 rod/Chrome 启页失败，recaptcha 502；克隆本身已成功并清理。生产 node-9 的 Chrome 可用，部署后再补一次真实同步 E2E。 |
+
+## 追加：voice 字段兼容（2026-12-01 09:0x）
+
+| 判据 | 结果 |
+| --- | --- |
+| `voice: "clone:<url>"` 直接走克隆，无需 audio_url/consent 字段 | PASS（`TestSpeechAudioURLSynchronous` 第二次请求） |
+| `voice: "<url>"` 裸 URL 缺 consent 回 400 | PASS（`TestSpeechVoiceURLRequiresConsent`） |
+| `voice` 普通名字/ID、default、逗号多说话人不受影响 | PASS（`TestVoiceFieldCloneParsing`） |
+| 同 URL 的 audio_url 与 voice=clone 共用缓存，不重复建声 | PASS（creates=1） |

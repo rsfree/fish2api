@@ -804,8 +804,9 @@ func handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
-	audioURL := cmp.Or(in.AudioURL, in.Metadata.AudioURL, in.Provider.Options.Fish.AudioURL)
-	consent := in.Consent || in.Metadata.Consent || in.Provider.Options.Fish.Consent
+	voiceURL, voiceConsent := voiceFieldClone(in.Voice)
+	audioURL := cmp.Or(in.AudioURL, in.Metadata.AudioURL, in.Provider.Options.Fish.AudioURL, voiceURL)
+	consent := in.Consent || in.Metadata.Consent || in.Provider.Options.Fish.Consent || voiceConsent
 	if len(in.References)+len(in.Metadata.References)+len(in.Provider.Options.Fish.References) > 0 {
 		if audioURL != "" {
 			fail(w, 400, "audio_url 与 references 不能同时使用:audio_url 走网页公开克隆,references 走官方 API")

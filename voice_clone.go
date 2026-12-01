@@ -43,7 +43,7 @@ const (
 )
 
 var (
-	errCloneConsent      = errors.New("audio_url 克隆需要 consent=true")
+	errCloneConsent      = errors.New("audio_url/voice 克隆需要 consent=true，或 voice 用 clone:<url> 显式声明授权")
 	errCloneQuality      = errors.New("参考音频质量不通过")
 	errCloneVerification = errors.New("上游要求人工验证")
 )
@@ -538,6 +538,27 @@ func cmpOr(a, b string) string {
 	return b
 }
 
+// voiceFieldClone 兼容只暴露 voice 字段的客户端：
+//
+//	voice = "clone:https://..."  → 显式声明授权，按参考音频克隆
+//	voice = "https://..."        → 按参考音频克隆，但仍需 consent=true
+//
+// 其他值（声音名/ID、default、逗号分隔多说话人）返回空，走原逻辑。
+func voiceFieldClone(v string) (audioURL string, explicitConsent bool) {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return "", false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "clone:http://") || strings.HasPrefix(lower, "clone:https://") {
+		return strings.TrimSpace(s[len("clone:"):]), true
+	}
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return s, false
+	}
+	return "", false
+}
+
 // prepareCloneVoice 在同步 TTS 入口做 audio_url 克隆：校验 consent、选号、建/复用声音。
 // 返回 false 时已经写好错误响应。
 func prepareCloneVoice(w http.ResponseWriter, r *http.Request, in *webTTSRequest) bool {
@@ -545,7 +566,7 @@ func prepareCloneVoice(w http.ResponseWriter, r *http.Request, in *webTTSRequest
 		return true
 	}
 	if !in.Consent {
-		fail(w, 400, "audio_url 克隆需要 consent=true（声明你拥有该音频或已获得说话人授权）")
+		fail(w, 400, "audio_url/voice 克隆需要 consent=true（声明你拥有该音频或已获得说话人授权），或 voice 用 clone:<url>")
 		return false
 	}
 	cred, err := resolveCred(r, true, false)
