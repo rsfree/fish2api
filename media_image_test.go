@@ -193,6 +193,8 @@ func TestImageRefsEndToEnd(t *testing.T) {
 		{"seedream-5-0", map[string]any{"image_size": "2560x1440"}, false},
 		// Gemini 系缺该字段会 reference_assets: required
 		{"nano-banana", map[string]any{"aspect_ratio": "1:1", "image_size": "1K"}, true},
+		// gpt-image 族同样需要该键（0.0.16 不带时线上 400 enqueue_failed）
+		{"gpt-image-2", map[string]any{"quality": "medium", "image_size": "1024x1024"}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.model, func(t *testing.T) {
@@ -331,11 +333,11 @@ func TestNeedsRefParams(t *testing.T) {
 		"nano-banana-2-lite":  true,
 		"gemini-3-pro-image":  true,
 		"fish-nano-banana":    true, // 带 fish- 前缀也要认出来
-		"seedream-5-0":        false,
+		"gpt-image-2":         true, // 0.0.15 带该键时 200，不带 400
+		"gpt-image-2.6-flare": true,
+		"minimax-h3-image":    true,
+		"seedream-5-0":        false, // 唯一不能带的族
 		"seedream-4-5":        false,
-		"gpt-image-2":         false,
-		"gpt-image-2.6-flare": false,
-		"minimax-h3-image":    false,
 		"":                    false,
 		"not-a-real-model":    false,
 	}

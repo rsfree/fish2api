@@ -343,20 +343,24 @@ func refAssets(refs []refImage) []map[string]string {
 
 // needsRefParams 判断该模型图生图时，params 里是否要补 reference_assets（连同 prompt）。
 //
-// 判据是参数族而不是模型名：Gemini 系（family 前缀 nano-banana，含
-// nano-banana / nano-banana-2-1 / nano-banana-2-lite / gemini-3-pro-image）
-// 缺这个字段会被上游判 reference_assets: required；seedream 系不读该字段，
-// 带着它反而过不了入队校验（2026-12-01 线上实测：seedream-5-0 / 4-5 图生图
-// 0/9 成功，去掉后恢复）。gpt-image / minimax 族同样不读，按「不注入」处理。
+// 2026-12-01 线上全模型矩阵实测（每个 available 的 image 模型各打一条 edit）：
+//   - nano-banana 族（nano-banana / 2-lite / 2-1 / gemini-3-pro-image）：不带就
+//     enqueue_failed `Invalid input.reference_assets: required.`，必须带；
+//   - gpt-image 族（2 / 2.5 / 2.6）：0.0.15 带该字段时 200，0.0.16 不带时 400
+//     enqueue_failed —— 同样必须带；
+//   - seedream 族（4-5 / 5-0）：唯一不能带的族，带上会被上游入队校验拒绝
+//     （0.0.14 全局补齐导致线上图生图 0/9 成功），只认顶层 refImages；
+//   - minimax 族：与 gpt-image 一样按「带」处理（0.0.15 的行为基线）。
 //
-// 表里没有的模型返回 false：宁可退回 0.0.13 的已验证形状，也不给未知族
-// 塞它可能不认识的键。
+// 所以判据是「除 seedream 外一律补」：唯一被实测证明会因此失败的族才排除，
+// 其余保持 0.0.15 已验证的行为。表里没有的模型返回 false —— 没有档位表的模型
+// 本来就会在参数折算阶段被拒，走不到这里。
 func needsRefParams(model string) bool {
 	def, ok := mediaSchema[strings.TrimPrefix(model, "fish-")]
 	if !ok {
 		return false
 	}
-	return strings.HasPrefix(def.Family, "nano-banana")
+	return !strings.HasPrefix(def.Family, "seedream-")
 }
 
 // uploadRefBlobs 把解码后的图逐张传上去，返回 refImages；顺序与输入一致。
