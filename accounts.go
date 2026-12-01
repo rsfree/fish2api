@@ -296,10 +296,13 @@ func (s *AccountStore) MarkImageExhausted(name string) {
 	a.ImageDay, a.ImageUsed = time.Now().Format("2006-01-02"), imageDailyLimit()
 }
 
-// Penalize 上游 429/5xx 后给账号加冷却:以 ACCOUNT_COOLDOWN_SECONDS 为基数,连续 429 按 2 倍指数退避
-// (30s → 60s → 120s …,封顶约 1 小时),叠加 ±20% 抖动;上游给了 Retry-After 就至少等那么久。
+// Penalize 上游 429/5xx 后给账号加冷却:以 ACCOUNT_COOLDOWN_SECONDS 为基数,连续 429 按 2 倍指数退避,
+// 本地退避封顶 ACCOUNT_COOLDOWN_MAX_SECONDS(默认 300s);上游给了 Retry-After 就至少等那么久。
 // 5xx 不升级档位(那是上游故障,不是这个账号被限流),只按当前档位冷却。
 // 同时解除所有绑定到这个号的调用方,下次请求自然会换号。返回实际冷却时长。
+//
+// 注意:日配额类错误(FREE_IMAGE_DAILY_LIMIT_REACHED / RISK_DAILY_LIMIT)不该走这里 ——
+// 当天不会恢复,冷却只会把一个还能做 TTS 的号也踢出池子。调用方应先判掉(见 media.go)。
 func (s *AccountStore) Penalize(name string, upstream time.Duration, escalate bool) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -310,16 +313,20 @@ func (s *AccountStore) Penalize(name string, upstream time.Duration, escalate bo
 	if escalate && a.failStreak < 6 {
 		a.failStreak++
 	}
+	ceiling := accountCooldownMax()
 	d := accountCooldown()
 	for i := 1; i < a.failStreak; i++ {
 		d *= 2
-		if d >= time.Hour {
-			d = time.Hour
+		if d >= ceiling {
+			d = ceiling
 			break
 		}
 	}
 	// 抖动只加在本地退避上;上游给的 Retry-After 是下限,不能被抖短。
 	d = jitterDuration(d, 20)
+	if d > ceiling {
+		d = ceiling
+	}
 	if upstream > d {
 		d = upstream
 	}
@@ -339,6 +346,20 @@ func (s *AccountStore) Success(name string) {
 		a.failStreak = 0
 		a.cooldownUntil = time.Time{}
 	}
+}
+
+// ClearCooldown 手动解除一个账号的冷却与退避档位(面板「清除冷却」)。
+// 账号不存在返回 false。冷却只存内存,重启也会清,但面板不该逼用户重启。
+func (s *AccountStore) ClearCooldown(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return false
+	}
+	a.failStreak = 0
+	a.cooldownUntil = time.Time{}
+	return true
 }
 
 // SetCreditOut 上游说额度用完(402)时调用:记下此刻余额,合成的轮询从此跳过它;用 X-Account 指定名字的请求不受影响。
@@ -420,6 +441,10 @@ func (e *coolingError) Error() string {
 	return fmt.Sprintf("所有账号都在冷却,约 %s 后恢复", e.retryAfter.Round(time.Second))
 }
 
+// errNoImageQuota 所有可用账号今天的生图额度都已用完。这是当日确定性事实,重试无用,
+// 也不该按鉴权失败(401)回给调用方。
+var errNoImageQuota = errors.New("可用账号今天的生图额度都用完了")
+
 func findAccount(pool []*Account, name string) *Account {
 	for _, a := range pool {
 		if a.Name == name {
@@ -448,12 +473,14 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred,
 	}
 
 	var pool, cooling []*Account
+	var quotaOut int
 	now := time.Now()
 	for _, x := range s.Accounts {
 		if !s.usable(x) || (spend && x.CreditOut != nil) {
 			continue
 		}
-		if image && x.imageLeft() <= 0 { // 今天 3 张已经用完,留给 TTS 和其他号
+		if image && x.imageLeft() <= 0 { // 今天 N 张已经用完,留给 TTS 和其他号
+			quotaOut++
 			continue
 		}
 		if now.Before(x.cooldownUntil) {
@@ -472,6 +499,9 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred,
 				}
 			}
 			return nil, &coolingError{retryAfter: time.Until(earliest)}
+		}
+		if quotaOut > 0 { // 有号可用,只是今天的生图额度都用完了
+			return nil, errNoImageQuota
 		}
 		return nil, errors.New("没有可用账号:用 X-Account 指定账号、X-Fish-Web-Token 直接给 token,或先添加账号并登录")
 	}
@@ -550,6 +580,7 @@ func (s *AccountStore) view(a *Account) map[string]any {
 		"name": a.Name, "email": a.Email, "has_password": a.Password != "", "provider": a.Provider,
 		"status": a.Status, "usable": s.usable(a), "credit_out": a.CreditOut != nil, "last_error": a.LastError, "user_id": a.UserID,
 		"image_left": a.imageLeft(), "image_limit": imageDailyLimit(),
+		"cooldown_seconds": max(0, int(time.Until(a.cooldownUntil).Seconds())),
 		"team_id": a.TeamID, "workspace_id": a.WorkspaceID,
 		"expires_at": rfc3339(a.Exp), "last_login": rfc3339(a.LastLogin), "last_check": rfc3339(a.LastCheck),
 		"seconds_left": nil, "token_preview": "",

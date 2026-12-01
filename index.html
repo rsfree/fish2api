@@ -544,6 +544,13 @@ function fmtLeft(a){
   var s=d>0?d+'天'+hh+'小时':(hh>0?hh+'小时'+mm+'分':mm+'分钟');
   return '<span class="tag '+(sec<3600?'t-warn':'t-ok')+'">剩余 '+s+'</span>';
 }
+// fmtDur 把秒数写成 "3分20秒" / "45秒",用于冷却剩余时间。
+function fmtDur(sec){
+  sec=Math.max(0,Math.floor(sec||0));
+  if(sec<60) return sec+'秒';
+  var m=Math.floor(sec/60),s=sec%60;
+  return s?m+'分'+s+'秒':m+'分';
+}
 var ST={ok:['可用','t-ok'],no_token:['无 token','t-warn'],login_failed:['登录失败','t-err']};
 function statusTag(a){var s=ST[a.status]||[a.status,'t-warn'];return '<span class="tag '+s[1]+'">'+esc(s[0])+'</span>'}
 function renderAccounts(){
@@ -562,8 +569,10 @@ function renderAccounts(){
       btns+='<button class="sm" data-act="remote">远程登录</button> ';
     }
     btns+='<button class="sm" data-act="token">更新 token</button> <button class="sm danger" data-act="del">删除</button>';
+    if(a.cooldown_seconds>0) btns+=' <button class="sm" data-act="uncool" title="被上游 429 后轮询会跳过它;清掉后下一次请求就能再用">清冷却</button>';
+    var cool=a.cooldown_seconds>0?' <span class="tag t-warn" title="上游限流冷却中,到期自动恢复;也可以点「清冷却」立刻解除">冷却 '+fmtDur(a.cooldown_seconds)+'</span>':'';
     return '<tr data-name="'+esc(a.name)+'"><td><b>'+esc(a.name)+'</b></td><td>'+esc(a.email)+'</td>'+
-      '<td>'+statusTag(a)+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+(a.image_left===0?' <span class="tag t-dim" title="今天 '+((a.image_limit||3))+' 张免费生图已用完,明天自动恢复;合成不受影响">生图用完</span>':'')+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
+      '<td>'+statusTag(a)+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+(a.image_left===0?' <span class="tag t-dim" title="今天 '+((a.image_limit||3))+' 张免费生图已用完,明天自动恢复;合成不受影响">生图用完</span>':'')+cool+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
       '<td>'+balanceCell(a)+'</td><td style="white-space:nowrap">'+btns+'</td></tr>';
   }).join('');
 }
@@ -589,8 +598,14 @@ function fmtCredit(p){
 $('accTable').onclick=function(e){
   var b=e.target.closest('button[data-act]'); if(!b) return;
   var name=b.closest('tr').dataset.name, act=b.dataset.act;
-  if(act==='del') delAccount(name); else if(act==='token') openToken(name); else if(act==='remote') openRemote(name); else loginAccount(name,act==='interactive');
+  if(act==='del') delAccount(name); else if(act==='token') openToken(name); else if(act==='remote') openRemote(name); else if(act==='uncool') clearCooldown(name); else loginAccount(name,act==='interactive');
 };
+function clearCooldown(name){
+  apiJSON('/api/accounts/'+encodeURIComponent(name)+'/cooldown/clear',{method:'POST'})
+    .then(function(){toast('✓ 已清除 '+name+' 的冷却')})
+    .catch(function(e){toast('✗ '+e.message)})
+    .then(loadAll);
+}
 $('accTable').onchange=function(e){
   var s=e.target.closest('select[data-act=provider]'); if(!s) return;
   var name=s.closest('tr').dataset.name, v=s.value;
@@ -1147,7 +1162,8 @@ var SETS=[
     ['ACCESS_KEY','管理员密钥','','登录面板用,至少 8 位,保存后马上生效;没设置时谁都能访问','pw']]],
   ['账号与 token',[
     ['TOKEN_VERIFY_INTERVAL_SECONDS','token 验证间隔(秒)','600','多久向 fish 确认一次 token 还能用,失效的提前踢掉'],
-    ['ACCOUNT_COOLDOWN_SECONDS','失败冷却(秒)','30','账号被 fish 限流或报错后,这段时间里轮询跳过它'],
+    ['ACCOUNT_COOLDOWN_SECONDS','失败冷却(秒)','30','账号被 fish 限流后冷却的基数,连续 429 翻倍,封顶见下一项'],
+    ['ACCOUNT_COOLDOWN_MAX_SECONDS','冷却封顶(秒)','300','本地指数退避最多这么久;上游 Retry-After 更长时仍按上游'],
     ['IMAGE_DAILY_LIMIT','每日生图上限(张/号)','3','非会员号 fish 免费档每天 3 张;会员号按实际填高']]],
   ['结果缓存',[
     ['CACHE_MAX_MB','缓存上限(MB)','256','同样的文字 + 声音 + 参数直接回放,不扣额度;0 = 关闭'],

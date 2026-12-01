@@ -227,8 +227,23 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// 限流与额度:按连续失败次数指数退避,并优先听上游 Retry-After
-		if cred.Account != nil && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
+		// 上游 4xx 的 body 形如 {"code":"FREE_IMAGE_DAILY_LIMIT_REACHED",...}。
+		// 先解析 code:日配额类不是限流,不能进冷却 —— 当天不会恢复,冷却只会把一个
+		// 还能跑 TTS 的号也一起踢出池子。
+		var ue struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(b, &ue)
+		quota := isQuotaCode(ue.Code)
+
+		if cred.Account != nil && quota {
+			store.MarkImageExhausted(cred.Account.Name)
+			store.Save()
+			logf("账号 %s 今日生图额度/风控限额已触顶(%s),换号重试", cred.Account.Name, ue.Code)
+		}
+		// 限流与故障:按连续失败次数指数退避,并优先听上游 Retry-After。
+		if cred.Account != nil && !quota && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
 			d := store.Penalize(cred.Account.Name, retryAfter(resp), resp.StatusCode == http.StatusTooManyRequests)
 			logf("账号 %s 生图上游返回 %d,冷却 %s 后再轮到它", cred.Account.Name, resp.StatusCode, d)
 		}
@@ -257,22 +272,10 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		// 上游 4xx 的 body 形如 {"code":"FREE_IMAGE_DAILY_LIMIT_REACHED",...},转成易读 detail
-		var ue struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		}
-		_ = json.Unmarshal(b, &ue)
-
-		if ue.Code == "FREE_IMAGE_DAILY_LIMIT_REACHED" {
-			if cred.Account != nil {
-				store.MarkImageExhausted(cred.Account.Name)
-				store.Save()
-				logf("账号 %s 今日免费生图额度已用完,换号重试", cred.Account.Name)
-			}
-			if !explicit && attempt == 0 {
-				continue // 换一个还有额度的号再来一次
-			}
+		// 日配额已记满、账号刚进冷却、或上游 5xx:换一个还有余量的号再来一次,
+		// 而不是把第一个号的失败直接甩给调用方。显式 X-Account 指定时不换。
+		if !explicit && attempt == 0 && (quota || resp.StatusCode == 429 || resp.StatusCode >= 500) {
+			continue
 		}
 		if ue.Code == "" {
 			mediaError(w, resp.StatusCode, b)
@@ -285,6 +288,10 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if groupID == "" {
+		if errors.Is(pickErr, errNoImageQuota) { // 有号可用,只是今天的生图额度都用完了:不是鉴权失败
+			fail(w, 429, fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit()))
+			return
+		}
 		if pickErr != nil { // 第二次换号时全在冷却 / 排队超时:把准确的 Retry-After 交给调用方
 			failCredErr(w, pickErr)
 			return
@@ -498,6 +505,16 @@ func fetchMediaFile(ctx context.Context, r *http.Request, rawURL string) (*http.
 		return nil, 502, fmt.Errorf("下载失败: %w", err)
 	}
 	return resp, 200, nil
+}
+
+// isQuotaCode 上游的日配额类错误码:当天不会恢复,不能按限流去冷却。
+// 这类错误应标记账号当天生图耗尽并换号,而不是把整个账号(含 TTS)停掉。
+func isQuotaCode(code string) bool {
+	switch code {
+	case "FREE_IMAGE_DAILY_LIMIT_REACHED", "RISK_DAILY_LIMIT":
+		return true
+	}
+	return false
 }
 
 // mediaError 上游非 200 的 JSON 错误体原样透传给调用方。

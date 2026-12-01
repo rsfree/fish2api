@@ -320,3 +320,115 @@ func TestRetryAfterParsing(t *testing.T) {
 type readCloser struct{ *strings.Reader }
 
 func (readCloser) Close() error { return nil }
+
+// 放开限制后的默认行为:并发上限 0 表示不排队,由冷却兜底。
+func TestGateUnlimitedWhenConcurrencyZero(t *testing.T) {
+	g := newAccountGate(0)
+	g.interval = 0 // 不排间隔
+	g.jitter = -1
+
+	var active, peak atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			release, err := g.acquire(context.Background())
+			if err != nil {
+				t.Errorf("不限并发时 acquire 不应失败: %v", err)
+				return
+			}
+			n := active.Add(1)
+			for {
+				p := peak.Load()
+				if n <= p || peak.CompareAndSwap(p, n) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			active.Add(-1)
+			release()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if peak.Load() < 2 {
+		t.Fatalf("并发上限为 0 时应放行并发,实际峰值 %d", peak.Load())
+	}
+}
+
+// 本地指数退避要封顶,否则一次 429 就能让账号在高峰期缺席十几分钟。
+func TestPenalizeCapsLocalBackoff(t *testing.T) {
+	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
+	t.Setenv("ACCOUNT_COOLDOWN_SECONDS", "10")
+	t.Setenv("ACCOUNT_COOLDOWN_MAX_SECONDS", "60")
+	s := NewAccountStore()
+	s.Accounts = []*Account{{Name: "a", Token: "tok", Status: "ok"}}
+
+	for i := range 8 {
+		if d := s.Penalize("a", 0, true); d > 60*time.Second {
+			t.Fatalf("第 %d 次退避超过封顶: %s", i+1, d)
+		}
+	}
+}
+
+func TestClearCooldown(t *testing.T) {
+	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
+	t.Setenv("ACCOUNT_COOLDOWN_SECONDS", "10")
+	s := NewAccountStore()
+	s.Accounts = []*Account{{Name: "a", Token: "tok", Status: "ok"}}
+
+	s.Penalize("a", time.Minute, true)
+	if s.ClearCooldown("missing") {
+		t.Fatal("不存在的账号不应返回 true")
+	}
+	if !s.ClearCooldown("a") {
+		t.Fatal("存在的账号应清除成功")
+	}
+	// 清除后退避档位也应归零,下一次回到最短档
+	if d := s.Penalize("a", 0, true); d > 12*time.Second {
+		t.Fatalf("清除冷却后应回到最短档,得到 %s", d)
+	}
+}
+
+func TestIsQuotaCode(t *testing.T) {
+	for _, c := range []string{"FREE_IMAGE_DAILY_LIMIT_REACHED", "RISK_DAILY_LIMIT"} {
+		if !isQuotaCode(c) {
+			t.Fatalf("%s 应识别为日配额类", c)
+		}
+	}
+	for _, c := range []string{"", "RATE_LIMITED", "INSUFFICIENT_CREDITS", "quota_limited"} {
+		if isQuotaCode(c) {
+			t.Fatalf("%s 不应识别为日配额类", c)
+		}
+	}
+}
+
+// 免费号当天额度用完后,选号应给出"额度用完"而不是鉴权失败。
+func TestPickImageReportsQuotaExhausted(t *testing.T) {
+	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
+	t.Setenv("IMAGE_DAILY_LIMIT", "1")
+	s := NewAccountStore()
+	s.Accounts = []*Account{{
+		Name: "a", Token: "tok", Status: "ok",
+		ImageDay: time.Now().Format("2006-01-02"), ImageUsed: 1,
+	}}
+
+	if _, err := s.PickImage(""); !errors.Is(err, errNoImageQuota) {
+		t.Fatalf("应返回 errNoImageQuota,得到 %v", err)
+	}
+
+	// 同一个号仍然可以做 TTS(合成不走生图额度)
+	if _, err := s.Pick("", true); err != nil {
+		t.Fatalf("生图额度用完不应影响合成选号: %v", err)
+	}
+
+	// failCredErr 应把它映射成 429,而不是 401
+	rec := httptest.NewRecorder()
+	failCredErr(rec, errNoImageQuota)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("额度用完应回 429,得到 %d", rec.Code)
+	}
+}

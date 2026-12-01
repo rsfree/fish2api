@@ -8,12 +8,17 @@
 //
 // 可调参数(环境变量,现读):
 //
-//	ACCOUNT_MAX_CONCURRENCY      每账号同时在途请求数,默认 1
-//	ACCOUNT_MIN_INTERVAL_MS      同一账号两次请求的最小间隔,默认 1200ms
-//	ACCOUNT_JITTER_PCT           间隔抖动百分比,默认 30(即 1200ms → 840~1560ms)
+//	ACCOUNT_MAX_CONCURRENCY      每账号同时在途请求数,默认 0(不限)
+//	ACCOUNT_MIN_INTERVAL_MS      同一账号两次请求的最小间隔,默认 0(不间隔)
+//	ACCOUNT_JITTER_PCT           间隔抖动百分比,默认 30(仅当间隔 > 0 时生效)
 //	ACCOUNT_QUEUE_TIMEOUT_SECONDS 排队超过多久直接回 429,默认 25s
 //	ACCOUNT_STICKY               1=同一调用方 10 分钟内固定用同一个号;0=纯轮询
 //	EGRESS_PAUSE_SECONDS         遇到挑战页后全局暂停多久,默认 60s
+//
+// 默认放开的理由:线上真实瓶颈是上游的日配额(FREE_IMAGE_DAILY_LIMIT_REACHED /
+// RISK_DAILY_LIMIT),不是瞬时并发;事先限速挡不住日配额,只会把吞吐压到单号
+// ~25 单/分钟。放开后由冷却(accounts.go 的 Penalize)在上游真回 429 时兜底。
+// 需要恢复旧节奏时把两个环境变量设回 1 / 1200 即可,不用改代码。
 package main
 
 import (
@@ -22,6 +27,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -35,10 +41,12 @@ import (
 
 // ---------------------------------------------------------------- 节奏闸门
 
-func accountMaxConcurrency() int { return envInt("ACCOUNT_MAX_CONCURRENCY", 1) }
+// accountMaxConcurrency 0 = 不限并发(闸门退化为空操作)。
+func accountMaxConcurrency() int { return envIntZero("ACCOUNT_MAX_CONCURRENCY", 0) }
 
+// accountMinInterval 0 = 不排间隔;非 0 时恢复"先占时间片再睡"的节奏控制。
 func accountMinInterval() time.Duration {
-	return time.Duration(envInt("ACCOUNT_MIN_INTERVAL_MS", 1200)) * time.Millisecond
+	return time.Duration(envIntZero("ACCOUNT_MIN_INTERVAL_MS", 0)) * time.Millisecond
 }
 
 func accountJitterPct() int { return envIntZero("ACCOUNT_JITTER_PCT", 30) }
@@ -55,7 +63,8 @@ func (e *errAccountBusy) Error() string {
 }
 
 // accountGate 一个账号(或一个裸 token)的节奏闸门。
-// sem 控制同时在途数;next 记录下一个可发起请求的时间点,后来者按间隔排队。
+// sem 控制同时在途数,sem == nil 表示不限并发;next 记录下一个可发起请求的时间点,
+// 间隔为 0 时不排队,直接放行。
 type accountGate struct {
 	sem      chan struct{}
 	mu       sync.Mutex
@@ -67,7 +76,7 @@ type accountGate struct {
 
 func newAccountGate(concurrency int) *accountGate {
 	if concurrency < 1 {
-		concurrency = 1
+		return &accountGate{} // 不限并发
 	}
 	return &accountGate{sem: make(chan struct{}, concurrency)}
 }
@@ -84,19 +93,25 @@ func (g *accountGate) step() time.Duration {
 }
 
 // acquire 拿到一个在途名额,并把本次请求排到合适的发起时间;release 必须调用且可重复调用。
+// 不限并发且不排间隔时是无锁空操作,由冷却负责阻挡真正被上游拒绝的账号。
 func (g *accountGate) acquire(ctx context.Context) (release func(), err error) {
-	queue := g.queue
-	if queue == 0 {
-		queue = accountQueueTimeout()
+	if g.sem == nil && g.step() <= 0 {
+		return func() {}, nil
 	}
-	timer := time.NewTimer(queue)
-	defer timer.Stop()
-	select {
-	case g.sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
-		return nil, &errAccountBusy{retryAfter: time.Second}
+	if g.sem != nil {
+		queue := g.queue
+		if queue == 0 {
+			queue = accountQueueTimeout()
+		}
+		timer := time.NewTimer(queue)
+		defer timer.Stop()
+		select {
+		case g.sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, &errAccountBusy{retryAfter: time.Second}
+		}
 	}
 
 	// 先占时间片再睡:并发进来的请求会依次得到 now、now+step、now+2*step……,
@@ -115,12 +130,20 @@ func (g *accountGate) acquire(ctx context.Context) (release func(), err error) {
 		select {
 		case <-t.C:
 		case <-ctx.Done():
-			<-g.sem // 还没返回 release,自己把名额还回去
+			if g.sem != nil {
+				<-g.sem // 还没返回 release,自己把名额还回去
+			}
 			return nil, ctx.Err()
 		}
 	}
 	var once sync.Once
-	return func() { once.Do(func() { <-g.sem }) }, nil
+	return func() {
+		once.Do(func() {
+			if g.sem != nil {
+				<-g.sem
+			}
+		})
+	}, nil
 }
 
 type gateRegistry struct {
@@ -289,7 +312,8 @@ func failRetry(w http.ResponseWriter, status int, msg string, d time.Duration) {
 	fail(w, status, msg)
 }
 
-// failCredErr 选号阶段的错误:忙/全冷却/出口暂停是可重试的,其余(没账号、没 token)按鉴权失败处理。
+// failCredErr 选号阶段的错误:忙/全冷却/出口暂停是可重试的,日配额耗尽按 429 说明,
+// 其余(没账号、没 token)按鉴权失败处理。
 func failCredErr(w http.ResponseWriter, err error) {
 	var busy *errAccountBusy
 	var cool *coolingError
@@ -298,6 +322,8 @@ func failCredErr(w http.ResponseWriter, err error) {
 		failRetry(w, http.StatusTooManyRequests, err.Error(), busy.retryAfter)
 	case errors.As(err, &cool):
 		failRetry(w, http.StatusTooManyRequests, err.Error(), cool.retryAfter)
+	case errors.Is(err, errNoImageQuota):
+		fail(w, http.StatusTooManyRequests, fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit()))
 	case errors.Is(err, errEgressBlocked):
 		failRetry(w, http.StatusServiceUnavailable, err.Error(), egressBlocked())
 	case errors.Is(err, context.DeadlineExceeded):

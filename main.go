@@ -57,6 +57,12 @@ func accountCooldown() time.Duration {
 	return time.Duration(envInt("ACCOUNT_COOLDOWN_SECONDS", 30)) * time.Second
 }
 
+// accountCooldownMax 本地指数退避的封顶。默认 5 分钟:一次 429 不该让账号在当天的高峰期
+// 连续缺席十几分钟;上游给了更长的 Retry-After 时仍以上游为准。
+func accountCooldownMax() time.Duration {
+	return time.Duration(envInt("ACCOUNT_COOLDOWN_MAX_SECONDS", 300)) * time.Second
+}
+
 func logf(format string, args ...any) { log.Printf(format, args...) }
 
 // ---------------------------------------------------------------- 工具
@@ -975,6 +981,18 @@ func handleAccountList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"accounts": store.Views()})
 }
 
+// handleAccountCooldownClear 手动解除账号冷却(面板「清除冷却」)。冷却只在内存、不落盘,
+// 但让用户重启容器来清一个号显然不合理;这里复用与"请求成功"相同的清零语义。
+func handleAccountCooldownClear(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !store.ClearCooldown(name) {
+		fail(w, 404, "账号不存在: "+name)
+		return
+	}
+	logf("账号 %s 的冷却已被手动清除", name)
+	writeJSON(w, 200, map[string]any{"ok": true, "name": name})
+}
+
 func handleAccountAdd(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Account          // name / email / password / token / team_id / workspace_id
@@ -1119,6 +1137,7 @@ func main() {
 	mux.HandleFunc("POST /api/accounts/{name}/login", handleAccountLogin)
 	mux.HandleFunc("GET /api/accounts/{name}/remote/ws", handleRemoteLogin) // 远程浏览器登录(画面推送 + 输入回传)
 	mux.HandleFunc("PATCH /api/accounts/{name}", handleAccountPatch)
+	mux.HandleFunc("POST /api/accounts/{name}/cooldown/clear", handleAccountCooldownClear)
 	mux.HandleFunc("PUT /api/accounts/{name}/token", handleAccountToken)
 	mux.HandleFunc("DELETE /api/accounts/{name}", handleAccountDelete)
 	mux.HandleFunc("GET /api/web/media/models", handleWebMediaModels)
