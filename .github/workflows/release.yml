@@ -121,7 +121,12 @@ jobs:
           if [ -z "${PREV:-}" ]; then
             RANGE="HEAD"; LIMIT="--max-count=50"   # 首版走全量历史，但要限长
           else
-            RANGE="${PREV}..${TAG}"; LIMIT=""
+            # 🔴 不能用 ${PREV}..${TAG}:按"先推镜像、后打 tag"的纪律,走到这一步新 tag
+            # 还没创建,git log 会以 128 失败并静默落到兜底文案 —— v0.0.13/14/15 的
+            # Release 说明全是「- Initial release」就是这么来的。
+            # HEAD 在三条入口下都等于本次要发布的那个提交(分支 push 检出 github.sha,
+            # tag 推送检出该 tag,workflow_dispatch 检出 inputs.tag)。
+            RANGE="${PREV}..HEAD"; LIMIT=""
           fi
           # 多行内容必须 heredoc 写 $GITHUB_OUTPUT，单行 echo 会被截断成第一条。
           {
