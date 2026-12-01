@@ -326,10 +326,10 @@ func uploadRefImageOnce(ctx context.Context, cred *WebCred, blob refBlob) (strin
 }
 
 // refAssets 把 refImages 折成上游 params.reference_assets 的形状。
-// 2026-12-01 抓包确认：网页端生成图生图时，params 里必须带
-// `reference_assets:[{objectKey, type:"image"}]`，只给顶层 refImages 时
-// Gemini 系（nano-banana / gemini-3-pro-image）会 enqueue_failed
-// `Invalid input.reference_assets: required.`；seedream 系不读这个字段。
+// 2026-12-01 抓包确认：网页端生成图生图时，Gemini 系（nano-banana /
+// gemini-3-pro-image）的 params 里必须带 `reference_assets:[{objectKey,type:"image"}]`，
+// 只给顶层 refImages 会 enqueue_failed `Invalid input.reference_assets: required.`。
+// 其他族不注入 —— 见 needsRefParams。
 func refAssets(refs []refImage) []map[string]string {
 	if len(refs) == 0 {
 		return nil
@@ -339,6 +339,24 @@ func refAssets(refs []refImage) []map[string]string {
 		out = append(out, map[string]string{"objectKey": r.ObjectKey, "type": "image"})
 	}
 	return out
+}
+
+// needsRefParams 判断该模型图生图时，params 里是否要补 reference_assets（连同 prompt）。
+//
+// 判据是参数族而不是模型名：Gemini 系（family 前缀 nano-banana，含
+// nano-banana / nano-banana-2-1 / nano-banana-2-lite / gemini-3-pro-image）
+// 缺这个字段会被上游判 reference_assets: required；seedream 系不读该字段，
+// 带着它反而过不了入队校验（2026-12-01 线上实测：seedream-5-0 / 4-5 图生图
+// 0/9 成功，去掉后恢复）。gpt-image / minimax 族同样不读，按「不注入」处理。
+//
+// 表里没有的模型返回 false：宁可退回 0.0.13 的已验证形状，也不给未知族
+// 塞它可能不认识的键。
+func needsRefParams(model string) bool {
+	def, ok := mediaSchema[strings.TrimPrefix(model, "fish-")]
+	if !ok {
+		return false
+	}
+	return strings.HasPrefix(def.Family, "nano-banana")
 }
 
 // uploadRefBlobs 把解码后的图逐张传上去，返回 refImages；顺序与输入一致。

@@ -182,55 +182,87 @@ func TestImageRefsEndToEnd(t *testing.T) {
 
 	pngBytes := tinyPNG(t, color.RGBA{0, 255, 0, 255})
 	b64 := base64.StdEncoding.EncodeToString(pngBytes)
-	body, _ := json.Marshal(map[string]any{
-		"model": "seedream-5-0", "prompt": "把背景改成蓝色", "wait": 0,
-		"params": map[string]any{"image_size": "2560x1440"},
-		"image":  []string{"data:image/png;base64," + b64, b64},
-	})
-	rec := httptest.NewRecorder()
-	handleWebMediaGenerate(rec, httptest.NewRequest(http.MethodPost, "/api/web/media", bytes.NewReader(body)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("应 200,得到 %d: %s", rec.Code, rec.Body.String())
-	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(uploads) != 2 || uploads[0] != "image/png" || uploads[1] != "image/png" {
-		t.Fatalf("应上传两张 image/png,得到 %v", uploads)
+	// 同一份参考图走不同参数族：params 里的 reference_assets 只能给 Gemini 系。
+	cases := []struct {
+		model      string
+		params     map[string]any
+		wantAssets bool
+	}{
+		// seedream 不读该字段，带上会被上游入队校验判 enqueue_failed（0.0.14 回归）
+		{"seedream-5-0", map[string]any{"image_size": "2560x1440"}, false},
+		// Gemini 系缺该字段会 reference_assets: required
+		{"nano-banana", map[string]any{"aspect_ratio": "1:1", "image_size": "1K"}, true},
 	}
-	for tag, b := range map[string]map[string]any{"price": priceBody, "generate": genBody} {
-		if b["variantKey"] != "edit" {
-			t.Fatalf("%s 的变体应是 edit,得到 %v", tag, b["variantKey"])
-		}
-		// params.reference_assets 是 Gemini 系 edit 的硬要求（抓包 2026-12-01）
-		pp, _ := b["params"].(map[string]any)
-		assets, ok := pp["reference_assets"].([]any)
-		if !ok || len(assets) != 2 {
-			t.Fatalf("%s 的 params.reference_assets 应有两项,得到 %#v", tag, pp["reference_assets"])
-		}
-		for i, raw := range assets {
-			a := raw.(map[string]any)
-			if a["type"] != "image" {
-				t.Fatalf("%s 第 %d 项 type 应是 image: %#v", tag, i, a)
+	for _, c := range cases {
+		t.Run(c.model, func(t *testing.T) {
+			mu.Lock()
+			uploads, priceBody, genBody = nil, nil, nil
+			mu.Unlock()
+
+			body, _ := json.Marshal(map[string]any{
+				"model": c.model, "prompt": "把背景改成蓝色", "wait": 0,
+				"params": c.params,
+				"image":  []string{"data:image/png;base64," + b64, b64},
+			})
+			rec := httptest.NewRecorder()
+			handleWebMediaGenerate(rec, httptest.NewRequest(http.MethodPost, "/api/web/media", bytes.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("应 200,得到 %d: %s", rec.Code, rec.Body.String())
 			}
-			if want := fmt.Sprintf("media_gen_ref/t/%d.png", i+1); a["objectKey"] != want {
-				t.Fatalf("%s 第 %d 项 objectKey=%v,想要 %s（保序）", tag, i, a["objectKey"], want)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(uploads) != 2 || uploads[0] != "image/png" || uploads[1] != "image/png" {
+				t.Fatalf("应上传两张 image/png,得到 %v", uploads)
 			}
-		}
-		refs, ok := b["refImages"].([]any)
-		if !ok || len(refs) != 2 {
-			t.Fatalf("%s 应带两张 refImages,得到 %#v", tag, b["refImages"])
-		}
-		for i, raw := range refs {
-			ref := raw.(map[string]any)
-			if ref["role"] != "ref" || ref["id"] == "" {
-				t.Fatalf("%s 第 %d 张缺 role/id: %#v", tag, i, ref)
+			for tag, b := range map[string]map[string]any{"price": priceBody, "generate": genBody} {
+				if b["variantKey"] != "edit" {
+					t.Fatalf("%s 的变体应是 edit,得到 %v", tag, b["variantKey"])
+				}
+				pp, _ := b["params"].(map[string]any)
+				assets, has := pp["reference_assets"]
+				if !c.wantAssets {
+					if has {
+						t.Fatalf("%s 的 params 不应带 reference_assets（上游会拒绝入队）: %#v", tag, pp)
+					}
+					if _, has := pp["prompt"]; has {
+						t.Fatalf("%s 的 params 不应带 prompt: %#v", tag, pp)
+					}
+				} else {
+					arr, ok := assets.([]any)
+					if !ok || len(arr) != 2 {
+						t.Fatalf("%s 的 params.reference_assets 应有两项,得到 %#v", tag, assets)
+					}
+					for i, raw := range arr {
+						a := raw.(map[string]any)
+						if a["type"] != "image" {
+							t.Fatalf("%s 第 %d 项 type 应是 image: %#v", tag, i, a)
+						}
+						if want := fmt.Sprintf("media_gen_ref/t/%d.png", i+1); a["objectKey"] != want {
+							t.Fatalf("%s 第 %d 项 objectKey=%v,想要 %s（保序）", tag, i, a["objectKey"], want)
+						}
+					}
+					if pp["prompt"] != "把背景改成蓝色" {
+						t.Fatalf("%s 的 params 应带 prompt,得到 %#v", tag, pp["prompt"])
+					}
+				}
+				refs, ok := b["refImages"].([]any)
+				if !ok || len(refs) != 2 {
+					t.Fatalf("%s 应带两张 refImages,得到 %#v", tag, b["refImages"])
+				}
+				for i, raw := range refs {
+					ref := raw.(map[string]any)
+					if ref["role"] != "ref" || ref["id"] == "" {
+						t.Fatalf("%s 第 %d 张缺 role/id: %#v", tag, i, ref)
+					}
+					want := fmt.Sprintf("media_gen_ref/t/%d.png", i+1)
+					if ref["objectKey"] != want {
+						t.Fatalf("%s 第 %d 张 objectKey=%v,想要 %s（保序）", tag, i, ref["objectKey"], want)
+					}
+				}
 			}
-			want := fmt.Sprintf("media_gen_ref/t/%d.png", i+1)
-			if ref["objectKey"] != want {
-				t.Fatalf("%s 第 %d 张 objectKey=%v,想要 %s（保序）", tag, i, ref["objectKey"], want)
-			}
-		}
+		})
 	}
 }
 
@@ -287,5 +319,29 @@ func TestLoggedAcceptsBodyAboveOld4MB(t *testing.T) {
 	h(rec, httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(body)))
 	if rec.Code != http.StatusOK || got != 5<<20 {
 		t.Fatalf("5MB 的请求应能进 handler,得到 %d / %d 字节", rec.Code, got)
+	}
+}
+
+// TestNeedsRefParams 锁住「params 里补 reference_assets」的族边界：
+// 只有 Gemini 系要补，其他族带上会被上游拒绝入队。
+func TestNeedsRefParams(t *testing.T) {
+	cases := map[string]bool{
+		"nano-banana":         true,
+		"nano-banana-2-1":     true,
+		"nano-banana-2-lite":  true,
+		"gemini-3-pro-image":  true,
+		"fish-nano-banana":    true, // 带 fish- 前缀也要认出来
+		"seedream-5-0":        false,
+		"seedream-4-5":        false,
+		"gpt-image-2":         false,
+		"gpt-image-2.6-flare": false,
+		"minimax-h3-image":    false,
+		"":                    false,
+		"not-a-real-model":    false,
+	}
+	for model, want := range cases {
+		if got := needsRefParams(model); got != want {
+			t.Fatalf("needsRefParams(%q)=%v,想要 %v", model, got, want)
+		}
 	}
 }

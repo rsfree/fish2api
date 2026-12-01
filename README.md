@@ -417,9 +417,12 @@ POST /v1/images/generations
 `refImages:[{id,role:"ref",objectKey}]` 随计价和下单一起发；`objectKey` 与账号绑定，
 **换号会自动重传**。载体字节按 mime 嗅探校验，非图片直接 400。
 
-> 上游各模型族的 edit 入参不同：`seedream` 系只认 `refImages`；Gemini 系
-> （`nano-banana*` / `gemini-3-pro-image`）还要求 **`params.reference_assets`**，
-> 网关已按网页端抓到的形状自动补上（`[{objectKey,type:"image"}]`）。
+> 上游各模型族的 edit 入参不同，网关**按参数族**决定是否补 `params.reference_assets`：
+> Gemini 系（`nano-banana*` / `gemini-3-pro-image`）缺它会 `enqueue_failed`
+> `Invalid input.reference_assets: required.`，必须补（`[{objectKey,type:"image"}]`，
+> 同时把 prompt 同步进 params）；`seedream` 系只认顶层 `refImages`，多给这个键会被
+> 上游入队校验拒绝（v0.0.14 的全局补齐导致 seedream 图生图 0/9 成功，v0.0.16 起按族判定）；
+> `gpt-image` / `minimax` 族不读该键，一并保持纯 `refImages` 形状。
 > 请求体超过 `MAX_REQUEST_BODY_MB`（默认 64）回 **413**，不会误报成 JSON 解析失败。
 >
 > **偶发故障容错**：申请上传地址与 PUT 都是幂等重发，遇到网络错误或 5xx 会**重试一次**

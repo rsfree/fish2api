@@ -216,14 +216,19 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			priceBody.RefImages = refs
-			// 网页端的真实形状:params 里要带 reference_assets,只给顶层 refImages
-			// 时 Gemini 系（nano-banana / gemini-3-pro-image）会 enqueue_failed。
-			genParams = maps.Clone(params)
-			genParams["reference_assets"] = refAssets(refs)
-			if in.Prompt != "" {
-				genParams["prompt"] = in.Prompt // 网页端 prompt 同时放 params 里
+			// params 里补 reference_assets 只是 Gemini 系的硬要求：只给顶层
+			// refImages 时 nano-banana / gemini-3-pro-image 会 enqueue_failed
+			// "Invalid input.reference_assets: required."。
+			// seedream 系不读该字段，全局补反而被上游入队校验拒绝（0.0.14 回归，
+			// 线上图生图 0/9 成功），所以按参数族注入，不做全局补齐。
+			if needsRefParams(in.Model) {
+				genParams = maps.Clone(params)
+				genParams["reference_assets"] = refAssets(refs)
+				if in.Prompt != "" {
+					genParams["prompt"] = in.Prompt // 网页端 prompt 同时放 params 里
+				}
+				priceBody.Params = genParams
 			}
-			priceBody.Params = genParams
 		}
 
 		// 1) 计价(上游要求下单时带 expectedCredits 与 pricingVersion 锁价)
