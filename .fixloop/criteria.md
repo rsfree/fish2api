@@ -50,3 +50,10 @@
 | `CLONE_REQUIRE_CONSENT=1` 时裸 URL 缺 consent 回 400 | PASS（`TestSpeechVoiceURLRequiresConsent`） |
 | 严格模式下 `clone:<url>` 仍可免 consent | PASS（原有 `voice=clone` 用例 + 严格模式解析） |
 | 同 URL 三种写法共用缓存，不重复建声 | PASS（creates=1） |
+
+## 追加：克隆 voice id 可见
+
+| 判据 | 结果 |
+| --- | --- |
+| 同步 TTS 响应头 `X-Clone-Voice-Id` 等于上游 model id | PASS（audio_url、voice=clone、裸 voice 三种请求均断言 m1） |
+| CORS `Access-Control-Expose-Headers` 包含该头 | PASS |

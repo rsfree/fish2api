@@ -588,6 +588,7 @@ func prepareCloneVoice(w http.ResponseWriter, r *http.Request, in *webTTSRequest
 	}
 	in.VoiceID = id
 	in.cred = cred
+	w.Header().Set("X-Clone-Voice-Id", id)
 	return true
 }
 

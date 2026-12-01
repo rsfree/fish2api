@@ -123,7 +123,7 @@ func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Expose-Headers", "X-Task-Id, X-Cache")
+		h.Set("Access-Control-Expose-Headers", "X-Task-Id, X-Cache, X-Clone-Voice-Id")
 		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", cmp.Or(r.Header.Get("Access-Control-Request-Headers"), "Authorization, Content-Type"))
@@ -847,6 +847,7 @@ func handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 		}
 		req.VoiceID = id
 		req.cred = cred
+		w.Header().Set("X-Clone-Voice-Id", id)
 	} else if in.Voice != "" && in.Voice != "default" {
 		var ids []any
 		for v := range strings.SplitSeq(in.Voice, ",") {

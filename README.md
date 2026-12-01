@@ -235,6 +235,7 @@ OpenAI 的 `instructions` 字段 Fish 没有对应功能，会被忽略；要控
   - 普通声音名/ID、`default`、逗号分隔多说话人不受影响；`audio_url` 优先于 `voice`。
 - 公开部署建议设 `CLONE_REQUIRE_CONSENT=1`：此时裸 URL 必须配 `consent=true`，或用 `clone:` 前缀。默认关闭是为了兼容只传 `voice` 的客户端。
 - **风险**：创建 public 声音时上游会要求勾“我有权分享此声音”，网关会替调用方勾选。默认放开意味着调用方传任意 URL 都会以你的账号发布公开声音；滥用可能导致账号被投诉/封禁，公开服务请开启严格模式。
+- 克隆出的 voice id 通过响应头 `X-Clone-Voice-Id` 返回；`curl -D -` 可直接看到。服务端请求记录里也会记成 `clone:<id>`。同一 URL 24h 内命中缓存时是同一个 id，服务重启后会重新克隆（新 id）。
 - SSRF 防护：只允许 http/https，拒绝私网/回环/CGNAT/链路本地，不走代理，最多 5 次重定向。
 - `/api/tts`（API key 模式）收到 `audio_url` 回 400；该模式要用官方 `references`（需 API 积分）。
 - 经 new-api 转发时字段要放 `metadata`：`{"metadata":{"audio_url":"...","consent":true}}`。

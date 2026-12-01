@@ -317,6 +317,9 @@ func TestSpeechAudioURLSynchronous(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "audio/") {
 		t.Fatalf("Content-Type 应为 audio/*,得到 %q", ct)
 	}
+	if got := rec.Header().Get("X-Clone-Voice-Id"); got != "m1" {
+		t.Fatalf("响应头应暴露克隆 voice id m1,得到 %q", got)
+	}
 	mu.Lock()
 	if creates != 1 {
 		t.Fatalf("应建 1 次声音,得到 %d", creates)
@@ -338,6 +341,9 @@ func TestSpeechAudioURLSynchronous(t *testing.T) {
 	if rec2.Body.String() != "AUDIO-BYTES" {
 		t.Fatalf("voice=clone:<url> 应回音频,得到 %q", rec2.Body.String())
 	}
+	if got := rec2.Header().Get("X-Clone-Voice-Id"); got != "m1" {
+		t.Fatalf("voice=clone 响应头应暴露 m1,得到 %q", got)
+	}
 	mu.Lock()
 	if creates != 1 {
 		t.Fatalf("同 URL 的 voice=clone 不应重复建声,得到 %d", creates)
@@ -355,6 +361,9 @@ func TestSpeechAudioURLSynchronous(t *testing.T) {
 	}
 	if rec3.Body.String() != "AUDIO-BYTES" {
 		t.Fatalf("裸 voice URL 应回音频,得到 %q", rec3.Body.String())
+	}
+	if got := rec3.Header().Get("X-Clone-Voice-Id"); got != "m1" {
+		t.Fatalf("裸 voice URL 响应头应暴露 m1,得到 %q", got)
 	}
 	mu.Lock()
 	if creates != 1 {
