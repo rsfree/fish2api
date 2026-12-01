@@ -98,6 +98,8 @@ Chromium 不支持带认证的代理，所以 `Egress.Proxy` 必须是本机回�
 gost -L http://127.0.0.1:28080 -F http://user:pass@142.4.122.11:1089
 ```
 
+容器必须能访问这个回环 shim：用 `network_mode: host`，或者把 shim 跑在同一个容器的 loopback 上。bridge 网络里的 `127.0.0.1` 不是宿主的回环。
+
 `egress.json`（0600，与 `accounts.json` 同目录）示例：
 
 ```json
