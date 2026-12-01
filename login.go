@@ -82,7 +82,7 @@ func profileDir(name string) string {
 }
 
 // 启动浏览器:优先用本机安装的 Chrome/Edge(reCAPTCHA 评分更好),去掉 rod 默认的自动化标记。
-func newBrowser(profile string, headless bool, disableGPU bool) (*rod.Browser, func(), error) {
+func newBrowser(profile string, headless bool, disableGPU bool, ident *Identity, eg *Egress) (*rod.Browser, func(), error) {
 	// Leakless(false):rod 的 leakless.exe 辅助进程常被 Windows Defender 误报拦截,
 	// 关闭后副作用仅是主进程异常退出时浏览器进程可能残留。
 	l := launcher.New().Leakless(false).UserDataDir(profile).
@@ -107,6 +107,15 @@ func newBrowser(profile string, headless bool, disableGPU bool) (*rod.Browser, f
 	}
 	if headless && disableGPU { // 容器里没有 GPU,Vulkan/EGL 初始化失败会让 viz 进程反复重启;
 		l = l.Set("disable-gpu") // 但登录页需要 WebGL(它是 reCAPTCHA 的评分项),所以登录不关 GPU
+	}
+	// 账号绑定了出口时，浏览器与 HTTP 必须从同一个 IP 出去，否则 reCAPTCHA token
+	// 是在 A IP 生成的、/task 却从 B IP 发出，评分会被判低或直接失败。
+	// QUIC 与 WebRTC 的非代理 UDP 都会绕过 HTTP 代理泄漏真实出口，一并关掉。
+	// 代理必须是本机回环上的无认证 shim：Chromium 不支持代理认证。
+	if eg != nil && eg.Proxy != "" {
+		l = l.Proxy(eg.Proxy).
+			Set("disable-quic", "").
+			Set("force-webrtc-ip-handling-policy", "disable_non_proxied_udp")
 	}
 	u, err := l.Launch()
 	if err != nil {
@@ -478,7 +487,8 @@ func loginViaBrowser(a Account, interactive bool) (string, error) {
 	// 自动登录一律无头:容器里没有显示器,而指纹与输入节奏做对之后无头也能过评分。
 	// 只有排查风控问题时才用 LOGIN_HEADED=1 临时改有头。
 	headless := !interactive && os.Getenv("LOGIN_HEADED") != "1"
-	b, cleanup, err := newBrowser(profileDir(a.Name), headless, false)
+	eg := egressOf(&WebCred{Account: &a})
+	b, cleanup, err := newBrowser(profileDir(a.Name), headless, false, a.Identity, eg)
 	if err != nil {
 		return "", err
 	}
@@ -488,6 +498,14 @@ func loginViaBrowser(a Account, interactive bool) (string, error) {
 	page, err := b.Page(proto.TargetCreateTarget{})
 	if err != nil {
 		return "", err
+	}
+
+	// 绑定了身份的账号走统一的身份外壳(UA/时区/语言/视口/WebGL);
+	// 未绑定的继续用旧的 spoofChrome + harden 逻辑，行为不变。
+	if a.Identity != nil {
+		if err := applyIdentity(page, a.Identity); err != nil {
+			logf("[登录] 账号「%s」身份注入失败(继续尝试): %v", a.Name, err)
+		}
 	}
 
 	if interactive { // 配置目录里已有有效 token(上次登录过)的话,第一轮轮询就直接拿到
@@ -519,13 +537,15 @@ func loginViaBrowser(a Account, interactive bool) (string, error) {
 		return "", fmt.Errorf("%d 秒内未检测到登录成功(未在 localStorage 找到 token)", interactiveTimeout)
 	}
 
-	if err := spoofChrome(page); err != nil {
-		logf("[登录] 指纹伪装失败(继续尝试): %v", err)
-	}
-	// 无头 Linux 的浏览器特征(空 plugins、无 window.chrome、SwiftShader 的 WebGL vendor)
-	// 会拉低 reCAPTCHA 评分,与 UA/brands 一起补齐成普通桌面 Chrome 的样子。
-	if _, err := page.EvalOnNewDocument(hardenFingerprintJS); err != nil {
-		logf("[登录] 注入指纹补丁失败(继续尝试): %v", err)
+	if a.Identity == nil {
+		if err := spoofChrome(page); err != nil {
+			logf("[登录] 指纹伪装失败(继续尝试): %v", err)
+		}
+		// 无头 Linux 的浏览器特征(空 plugins、无 window.chrome、SwiftShader 的 WebGL vendor)
+		// 会拉低 reCAPTCHA 评分,与 UA/brands 一起补齐成普通桌面 Chrome 的样子。
+		if _, err := page.EvalOnNewDocument(hardenFingerprintJS); err != nil {
+			logf("[登录] 注入指纹补丁失败(继续尝试): %v", err)
+		}
 	}
 	if err := page.Navigate(authURL); err != nil {
 		return "", fmt.Errorf("打开登录页失败: %w", err)

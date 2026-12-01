@@ -85,7 +85,13 @@ func handleRemoteLogin(w http.ResponseWriter, r *http.Request) {
 		sendErr("这台机器没有 Chrome/Chromium,无法远程登录")
 		return
 	}
-	b, cleanup, err := newBrowser(profileDir(name), true, false)
+	var ident *Identity
+	var eg *Egress
+	if acc := store.Get(name); acc != nil {
+		ident = acc.Identity
+		eg = egressOf(&WebCred{Account: acc})
+	}
+	b, cleanup, err := newBrowser(profileDir(name), true, false, ident, eg)
 	if err != nil {
 		sendErr("启动浏览器失败: " + err.Error())
 		return
@@ -97,11 +103,17 @@ func handleRemoteLogin(w http.ResponseWriter, r *http.Request) {
 		sendErr("创建页面失败: " + err.Error())
 		return
 	}
-	if _, err := page.EvalOnNewDocument(hardenFingerprintJS); err != nil {
-		logf("[远程登录] 指纹补丁注入失败(继续): %v", err)
-	}
-	if err := spoofChrome(page); err != nil {
-		logf("[远程登录] 指纹伪装失败(继续): %v", err)
+	if ident != nil {
+		if err := applyIdentity(page, ident); err != nil {
+			logf("[远程登录] 身份注入失败(继续): %v", err)
+		}
+	} else {
+		if _, err := page.EvalOnNewDocument(hardenFingerprintJS); err != nil {
+			logf("[远程登录] 指纹补丁注入失败(继续): %v", err)
+		}
+		if err := spoofChrome(page); err != nil {
+			logf("[远程登录] 指纹伪装失败(继续): %v", err)
+		}
 	}
 	if err := page.Navigate(authURL); err != nil {
 		sendErr("打开登录页失败: " + err.Error())

@@ -299,7 +299,7 @@ func TestSpeechAudioURLSynchronous(t *testing.T) {
 	oldUpstream, oldStore, oldRe := upstream, store, recaptchaTokenFn
 	upstream = fake.URL
 	store = NewAccountStore()
-	recaptchaTokenFn = func(bool) (string, error) { return "test-token", nil }
+	recaptchaTokenFn = func(*WebCred, bool) (string, error) { return "test-token", nil }
 	t.Cleanup(func() { upstream, store, recaptchaTokenFn = oldUpstream, oldStore, oldRe })
 
 	body := fmt.Sprintf(`{"model":"s2.1-pro","input":"同步克隆测试","audio_url":%q,"consent":true,"response_format":"mp3"}`, audioSrv.URL+"/v.mp3")

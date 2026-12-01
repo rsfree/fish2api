@@ -297,7 +297,7 @@ func TestEgressBlockRejectsUpstreamCalls(t *testing.T) {
 	if d <= 0 || egressBlocked() <= 0 {
 		t.Fatalf("blockEgress 后应处于暂停状态,d=%s blocked=%s", d, egressBlocked())
 	}
-	if _, err := upRequest(context.Background(), "GET", "/user/self", nil, nil); !errors.Is(err, errEgressBlocked) {
+	if _, err := upRequest(context.Background(), nil, "GET", "/user/self", nil, nil); !errors.Is(err, errEgressBlocked) {
 		t.Fatalf("暂停期间不应发出上游请求,得到 %v", err)
 	}
 }

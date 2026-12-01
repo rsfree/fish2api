@@ -186,7 +186,9 @@ func readJSON(r *http.Request, v any) error {
 	return json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(v)
 }
 
-func upRequest(ctx context.Context, method, path string, headers map[string]string, body []byte) (*http.Response, error) {
+// upRequest 发一次上游请求。cred 决定走哪个出口：账号绑定后强制走它自己的 IP，
+// 未绑定（cred 为 nil 或 EgressID 为空）才用进程默认出口。
+func upRequest(ctx context.Context, cred *WebCred, method, path string, headers map[string]string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, upstream+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -202,17 +204,22 @@ func upRequest(ctx context.Context, method, path string, headers map[string]stri
 		req.Header.Set("Content-Type", "application/json")
 	}
 	// 出口正在被挑战时一律不发,避免把风控从"挑战"升级成"封禁"。
-	if d := egressBlocked(); d > 0 {
+	// 绑定出口的账号只看自己的熔断，不再被别的出口的挑战连坐。
+	eg, client, err := egresses.forCred(cred)
+	if err != nil {
+		return nil, err
+	}
+	if d := egressBlockedFor(eg); d > 0 {
 		return nil, fmt.Errorf("%w(还需 %s)", errEgressBlocked, d.Round(time.Second))
 	}
-	return http.DefaultClient.Do(req)
+	return client.Do(req)
 }
 
 // proxyJSON 把上游 GET 的 JSON 响应(含错误)原样转给调用方。
 func proxyJSON(w http.ResponseWriter, r *http.Request, path string, headers map[string]string) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	resp, err := upRequest(ctx, "GET", path, headers, nil)
+	resp, err := upRequest(ctx, nil, "GET", path, headers, nil)
 	if err != nil {
 		fail(w, 502, "上游请求失败: "+err.Error())
 		return
@@ -361,7 +368,7 @@ var errTokenInvalid = errors.New("token 无效或已失效(上游 401)")
 func whoami(cred *WebCred) (id, email string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	resp, err := upRequest(ctx, "GET", "/user/self", webHeaders(cred), nil)
+	resp, err := upRequest(ctx, cred, "GET", "/user/self", webHeaders(cred), nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -410,6 +417,11 @@ func webHeaders(cred *WebCred) map[string]string {
 	}
 	if cred.WorkspaceID != "" {
 		h["x-workspace-id"] = cred.WorkspaceID
+	}
+	// 绑定了身份的账号，请求头必须和它浏览器外壳同源：UA、client hints、语言
+	// 任何一项对不上，都是“页面说 A、请求说 B”的现成破绽。
+	for k, v := range identityOf(cred).headers() {
+		h[k] = v
 	}
 	return h
 }
@@ -528,7 +540,7 @@ func handleAPIKeyTTS(w http.ResponseWriter, r *http.Request) {
 	headers["model"] = in.Model
 	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
 	defer cancel()
-	resp, err := upRequest(ctx, "POST", "/v1/tts", headers, payload)
+	resp, err := upRequest(ctx, nil, "POST", "/v1/tts", headers, payload)
 	if err != nil {
 		fail(w, 502, "上游请求失败: "+err.Error())
 		return
@@ -606,16 +618,16 @@ func handleWebTTS(w http.ResponseWriter, r *http.Request) {
 	serveWebTTS(w, r, &in)
 }
 
-// recaptchaTokenFn 只给测试替换；生产就是 recaptchaToken。
-var recaptchaTokenFn = recaptchaToken
+// recaptchaTokenFn 只给测试替换；生产就是 recaptchaTokenFor。
+var recaptchaTokenFn = func(cred *WebCred, force bool) (string, error) { return recaptchaTokenFor(cred, force) }
 
 // postTask 发起一次 /task:自动带上 reCAPTCHA token(recaptchaToken 内部有缓存)。
 func postTask(ctx context.Context, cred *WebCred, in *webTTSRequest) (*http.Response, error) {
-	token, err := recaptchaTokenFn(false)
+	token, err := recaptchaTokenFn(cred, false)
 	if err != nil {
 		return nil, err
 	}
-	return upRequest(ctx, "POST", "/task", webHeaders(cred), buildTaskBody(in, token))
+	return upRequest(ctx, cred, "POST", "/task", webHeaders(cred), buildTaskBody(in, token))
 }
 
 // isRecaptchaRejection 上游 400 且在说 reCAPTCHA 的事(缓存的 token 刚好过期/被风控)。
@@ -681,7 +693,7 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 	}
 	if isRecaptchaRejection(resp) { // 缓存的 token 刚好被上游判过期:强制换新重试一次
 		logf("reCAPTCHA token 被上游拒绝,强制换新重试")
-		if _, terr := recaptchaToken(true); terr != nil {
+		if _, terr := recaptchaTokenFn(cred, true); terr != nil {
 			fail(w, 502, "重新获取人机验证失败: "+terr.Error())
 			return
 		}
@@ -713,9 +725,9 @@ func serveWebTTS(w http.ResponseWriter, r *http.Request, in *webTTSRequest) {
 			return
 		}
 	}
-	if challengeResponse(resp) { // Cloudflare 挑战页:全局暂停,继续打只会让风控升级
+	if challengeResponse(resp) { // Cloudflare 挑战页:只暂停该账号自己的出口
 		resp.Body.Close()
-		d := blockEgress(egressPause())
+		d := blockEgressFor(egressOf(cred), egressPause())
 		logf("上游返回风控挑战页,暂停出站 %s", d.Round(time.Second))
 		failRetry(w, http.StatusServiceUnavailable, "上游返回风控挑战页,本机暂停出站,稍后重试", d)
 		return
@@ -882,7 +894,7 @@ func resolveVoice(ctx context.Context, voice string) (string, error) {
 	if id, ok := voiceCache.Load(voice); ok {
 		return id.(string), nil
 	}
-	resp, err := upRequest(ctx, "GET", "/model?page_size=1&title="+url.QueryEscape(voice), nil, nil)
+	resp, err := upRequest(ctx, nil, "GET", "/model?page_size=1&title="+url.QueryEscape(voice), nil, nil)
 	if err != nil {
 		return "", fmt.Errorf("搜索声音失败: %w", err)
 	}
@@ -918,6 +930,10 @@ func handleWebCredit(w http.ResponseWriter, r *http.Request) {
 	if uid == "" { // 账号库里还没记 user_id,或者是请求头直接给的 token
 		var err error
 		if uid, _, err = whoami(cred); err != nil {
+			if errors.Is(err, errEgressUnavailable) {
+				fail(w, http.StatusServiceUnavailable, err.Error()) // 出口问题不是 token 问题,别让客户端去换 key
+				return
+			}
 			fail(w, 401, "查不到这个 token 的用户: "+err.Error())
 			return
 		}
@@ -928,8 +944,8 @@ func handleWebCredit(w http.ResponseWriter, r *http.Request) {
 	var pkg, apiCredit any // 两个钱包并行查,省一个来回
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); pkg = wallet(ctx, "/wallet/"+uid+"/package", h) }()          // 订阅套餐(网页用)
-	go func() { defer wg.Done(); apiCredit = wallet(ctx, "/wallet/"+uid+"/api-credit", h) }() // API 积分(API key 用)
+	go func() { defer wg.Done(); pkg = wallet(ctx, cred, "/wallet/"+uid+"/package", h) }()          // 订阅套餐(网页用)
+	go func() { defer wg.Done(); apiCredit = wallet(ctx, cred, "/wallet/"+uid+"/api-credit", h) }() // API 积分(API key 用)
 	wg.Wait()
 	writeJSON(w, 200, map[string]any{"user_id": uid, "package": pkg, "api_credit": apiCredit})
 }
@@ -938,7 +954,7 @@ func handleWebCredit(w http.ResponseWriter, r *http.Request) {
 func packageBalance(cred *WebCred) (float64, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	raw, ok := wallet(ctx, "/wallet/"+cred.UserID+"/package", webHeaders(cred)).(json.RawMessage)
+	raw, ok := wallet(ctx, cred, "/wallet/"+cred.UserID+"/package", webHeaders(cred)).(json.RawMessage)
 	var p struct {
 		Balance float64 `json:"balance"`
 		Extra   float64 `json:"extra_balance"`
@@ -950,8 +966,8 @@ func packageBalance(cred *WebCred) (float64, bool) {
 }
 
 // wallet 查一个钱包,返回上游 JSON;失败时返回 {error} 或 {status, body}。
-func wallet(ctx context.Context, path string, headers map[string]string) any {
-	resp, err := upRequest(ctx, "GET", path, headers, nil)
+func wallet(ctx context.Context, cred *WebCred, path string, headers map[string]string) any {
+	resp, err := upRequest(ctx, cred, "GET", path, headers, nil)
 	if err != nil {
 		return map[string]any{"error": err.Error()}
 	}
@@ -1169,6 +1185,12 @@ func main() {
 	mux.HandleFunc("GET /api/accounts", handleAccountList)
 	mux.HandleFunc("POST /api/accounts", handleAccountAdd)
 	mux.HandleFunc("POST /api/accounts/{name}/login", handleAccountLogin)
+	mux.HandleFunc("POST /api/accounts/{name}/bind", handleAccountBind) // 绑定/解绑出口 + 生成身份
+	mux.HandleFunc("GET /api/egress", handleEgressList)
+	mux.HandleFunc("POST /api/egress", handleEgressUpsert)
+	mux.HandleFunc("PATCH /api/egress/{id}", handleEgressPatch)
+	mux.HandleFunc("DELETE /api/egress/{id}", handleEgressDelete)
+	mux.HandleFunc("POST /api/egress/{id}/probe", handleEgressProbe)
 	mux.HandleFunc("GET /api/accounts/{name}/remote/ws", handleRemoteLogin) // 远程浏览器登录(画面推送 + 输入回传)
 	mux.HandleFunc("PATCH /api/accounts/{name}", handleAccountPatch)
 	mux.HandleFunc("POST /api/accounts/{name}/cooldown/clear", handleAccountCooldownClear)
@@ -1194,6 +1216,7 @@ func main() {
 	adminRoutes(mux)
 
 	go store.RefreshLoop() // 始终后台验证 token 有效性、踢掉死 token;有浏览器的机器还会自动重登(见 RefreshLoop)
+	egresses.ProbeLoop()   // 定期探测每个出口的真实 IP，漂移/不可达就摘掉对应账号
 	Warmup()               // 预热收割浏览器并取一个 token,让首个合成请求免付冷启动(见 recaptcha.go)
 	if !hasBrowser {
 		logf("本机没有 Chrome/Edge:登录功能关闭,只接收推送/粘贴的 token(服务器模式);token 仍会定期向上游验证")

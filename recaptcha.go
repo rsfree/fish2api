@@ -5,10 +5,11 @@
 // grecaptcha.enterprise.execute(SITEKEY, {action:"playground"}) 拿 token 再随请求提交。
 //
 // 因此这里用 rod 在无头浏览器里打开一个 fish.audio 页面,执行同一段脚本收割 token。
-// 实测要点:
-//   - 不需要任何登录态,任何 fish.audio 页面都能执行,headless 即可通过(评分够);
-//   - token 约 120 秒有效期,期内可复用(同一 token 连续两次 /task 都 200),所以缓存到 100 秒;
-//   - 收割耗时约 1~2 秒,浏览器常驻,token 临期才换新。
+//
+// 2026-12-01 起按「身份」分桶(P0 实测):全局单 token + 单 _recaptcha profile 会把所有
+// 账号的收割行为绑在同一台“设备”上,是上游做账号关联的现成入口。现在每个身份
+// (账号绑定出口时生成)有独立的收割 profile、独立浏览器、独立 token 缓存,并且浏览器
+// 自身也走该账号的出口;未绑定身份的账号继续共用 default 桶,保持旧行为。
 package main
 
 import (
@@ -17,8 +18,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -35,133 +38,240 @@ func recaptchaTTL() time.Duration {
 	return time.Duration(envInt("RECAPTCHA_TTL_SECONDS", 100)) * time.Second
 }
 
-var (
-	recaptchaMu   sync.Mutex
-	recaptchaTok  string
-	recaptchaAt   time.Time
-	recaptchaPage *rod.Page
-	recaptchaKill func()
-)
-
-// recaptchaToken 返回一个可用的 reCAPTCHA token,临期自动换新;force=true 强制重新收割。
-// 需要本机有 Chrome/Edge(在无头浏览器里收割,与账号登录态无关)。
-func recaptchaToken(force bool) (string, error) {
-	recaptchaMu.Lock()
-	defer recaptchaMu.Unlock()
-	if !force && recaptchaTok != "" && time.Since(recaptchaAt) < recaptchaTTL() {
-		return recaptchaTok, nil
-	}
-	token, err := harvestRecaptcha()
-	if err != nil { // 页面/浏览器可能被导航或关掉了,重建一次再试
-		resetRecaptcha()
-		if token, err = harvestRecaptcha(); err != nil {
-			return "", err
-		}
-	}
-	recaptchaTok, recaptchaAt = token, time.Now()
-	return token, nil
-}
-
-// recaptchaProfile 收割浏览器的持久化配置目录。
+// recaptchaProfile 默认(未绑定身份)收割浏览器的持久化配置目录。
 // 注意(Windows 特有):Chromium 用全新配置目录首次启动时,会拿空密码试登一次 Windows 账户,
 // 账户有密码就会在安全日志里记一条 4625 登录失败;结果缓存在配置目录里,之后不再试。
 // 所以这里用固定目录而不是每次临时目录,把这件事限制在只发生一次;Linux/容器没有这个行为。
 var recaptchaDir = filepath.Join(profileRoot, "_recaptcha")
 
-// harvestRecaptcha 在常驻页面里执行 reCAPTCHA;页面不可用就重建。
-func harvestRecaptcha() (string, error) {
-	if recaptchaPage != nil {
-		if info, e := recaptchaPage.Info(); e == nil && info != nil {
-			t0 := time.Now()
-			tok, err := execRecaptcha(recaptchaPage)
-			if err == nil {
-				logf("reCAPTCHA token 收割成功(%.1fs,长度 %d)", time.Since(t0).Seconds(), len(tok))
-				return tok, nil
-			}
-			logf("复用收割页面失败(%.1fs): %v", time.Since(t0).Seconds(), err)
+// harvestSession 一个身份一套收割浏览器 + token 缓存。
+type harvestSession struct {
+	mu       sync.Mutex
+	key      string
+	ident    *Identity
+	eg       *Egress
+	page     *rod.Page
+	kill     func()
+	token    string
+	at       time.Time
+	lastUsed atomic.Int64 // unix nano，LRU 用；不放 s.mu 里，避免巡检被收割卡住
+}
+
+var harvestPool = struct {
+	mu sync.Mutex
+	m  map[string]*harvestSession
+}{m: map[string]*harvestSession{}}
+
+// recaptchaToken 默认桶的旧入口，Warmup / 未绑定身份的账号继续用。
+func recaptchaToken(force bool) (string, error) { return recaptchaTokenFor(nil, force) }
+
+// recaptchaTokenFor 返回该凭证对应身份的可用 token;force=true 强制重新收割。
+// token 与「身份 + 出口」绑定缓存:身份换了出口必须重建浏览器，否则页面还在旧 IP 上。
+func recaptchaTokenFor(cred *WebCred, force bool) (string, error) {
+	ident := identityOf(cred)
+	eg := egressOf(cred)
+	key := recaptchaKeyFor(cred)
+	s := harvestSessionFor(key, ident, eg)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUsed.Store(time.Now().UnixNano())
+	if !force && s.token != "" && time.Since(s.at) < recaptchaTTL() {
+		return s.token, nil
+	}
+	headed := os.Getenv("RECAPTCHA_HEADED") == "1"
+	tok, err := s.harvest(headed)
+	if err != nil { // 页面/浏览器可能被导航或关掉了,重建一次再试
+		logf("[recaptcha] 身份 %s 收割失败,重建: %v", key, err)
+		s.resetLocked()
+		if tok, err = s.harvest(headed); err != nil {
+			return "", err
 		}
 	}
-	resetRecaptcha()
+	s.token, s.at = tok, time.Now()
+	return tok, nil
+}
+
+// recaptchaKeyFor 收割桶的键：身份 + 出口。身份决定浏览器指纹，出口决定收割时的源 IP，
+// 两者任一变化都必须重建浏览器，不能复用旧会话里的 token。
+func recaptchaKeyFor(cred *WebCred) string {
+	ident := identityOf(cred)
+	eg := egressOf(cred)
+	if ident == nil {
+		return "default"
+	}
+	if eg == nil {
+		return ident.ID
+	}
+	return ident.ID + "@" + eg.ID
+}
+
+func harvestSessionFor(key string, ident *Identity, eg *Egress) *harvestSession {
+	harvestPool.mu.Lock()
+	defer harvestPool.mu.Unlock()
+	if s := harvestPool.m[key]; s != nil {
+		return s
+	}
+	s := &harvestSession{key: key, ident: ident, eg: eg}
+	s.lastUsed.Store(time.Now().UnixNano())
+	harvestPool.m[key] = s
+	evictHarvestLocked(key)
+	return s
+}
+
+// evictHarvestLocked 控制常驻浏览器数量:14 个身份全常驻约 4~6GB,
+// 小机器扛不住。默认最多 6 个,超出后关掉最久没用的;正在收割的那个不受影响,
+// 被误关的那个下次请求会自己重建,只是一次冷启动。
+func evictHarvestLocked(keep string) {
+	maxN := envInt("RECAPTCHA_POOL_MAX", 6)
+	if maxN <= 0 || len(harvestPool.m) <= maxN {
+		return
+	}
+	type entry struct {
+		k string
+		t int64
+	}
+	var list []entry
+	for k, v := range harvestPool.m {
+		if k != keep {
+			list = append(list, entry{k, v.lastUsed.Load()})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].t < list[j].t })
+	for len(harvestPool.m) > maxN && len(list) > 0 {
+		victim := list[0]
+		list = list[1:]
+		s := harvestPool.m[victim.k]
+		delete(harvestPool.m, victim.k)
+		logf("[recaptcha] 收割池超过 %d 个，回收最久未用的身份 %s", maxN, victim.k)
+		go s.close()
+	}
+}
+
+func (s *harvestSession) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resetLocked()
+}
+
+func (s *harvestSession) resetLocked() {
+	if s.kill != nil {
+		s.kill()
+		s.kill = nil
+	}
+	s.page = nil
+	s.token = ""
+}
+
+// harvest 在常驻页面里执行 reCAPTCHA;页面不可用就重建。调用方持 s.mu。
+func (s *harvestSession) harvest(headed bool) (string, error) {
+	if s.page != nil {
+		if info, e := s.page.Info(); e == nil && info != nil {
+			t0 := time.Now()
+			tok, err := execRecaptcha(s.page)
+			if err == nil {
+				logf("reCAPTCHA token 收割成功(%.1fs,长度 %d,身份 %s)", time.Since(t0).Seconds(), len(tok), s.key)
+				return tok, nil
+			}
+			logf("复用收割页面失败(%.1fs,身份 %s): %v", time.Since(t0).Seconds(), s.key, err)
+		}
+	}
+	s.resetLocked()
 	if !hasBrowser && !downloadBrowser() {
 		return "", errors.New(
 			"网页合成每次都要 reCAPTCHA 人机验证,需要在无头浏览器里自动获取,但没有找到浏览器;" +
 				"安装 Chrome/Edge/Chromium,或设 RECAPTCHA_ALLOW_DOWNLOAD=1 允许 rod 自动下载无头内核," +
 				"或改用 API key 模式(/api/tts)")
 	}
-	// RECAPTCHA_HEADED=1 可改用有头窗口收割(排查风控问题时用,平时不需要)
-	headed := os.Getenv("RECAPTCHA_HEADED") == "1"
-	b, cleanup, dir, err := openRecaptchaBrowser(headed)
+	b, cleanup, dir, err := openHarvestBrowser(s.key, s.ident, s.eg, headed)
 	if err != nil {
 		return "", err
 	}
 	// 整条收割链路 150 秒硬超时:CDP 调用在浏览器抽风时可能永远不返回,必须兜住
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
-	defer cancel()
-	// 候选收割页:sitekey 只绑定域名不挑页面,轻量纯文本页(robots.txt)加载 1 秒内、
-	// 常驻时后台零 CPU;不行再退回完整 SPA 页(加载要十几秒)
+
+	// 先建空白页 → 指纹/时区/语言/出口都就位 → 再导航,页面加载时读到的必须已是目标身份。
+	page, err := b.Context(ctx).Page(proto.TargetCreateTarget{})
+	if err != nil {
+		cancel()
+		cleanup()
+		return "", fmt.Errorf("创建收割页面失败: %w", err)
+	}
+	page = page.Context(ctx)
+	if s.ident != nil {
+		if err := applyIdentity(page, s.ident); err != nil {
+			logf("[recaptcha] 身份 %s 注入失败(继续): %v", s.key, err)
+		}
+	} else {
+		normalizeUA(page) // 无头 Chrome 的 UA 带 "HeadlessChrome",抹掉这个明显标记
+	}
+
 	harvestPages := []string{"https://fish.audio/robots.txt", "https://fish.audio/auth/"}
-	var page *rod.Page
 	var tok string
 	var lastErr error
 	for _, u := range harvestPages {
-		p, err := b.Context(ctx).Page(proto.TargetCreateTarget{URL: u})
-		if err != nil {
-			lastErr = fmt.Errorf("创建页面失败(%s): %w", u, err)
-			continue
-		}
-		p = p.Context(ctx)
-		normalizeUA(p) // 无头 Chrome 的 UA 带 "HeadlessChrome",抹掉这个明显标记
-		if _, err := p.Timeout(20 * time.Second).Element("body"); err != nil {
+		if err := page.Navigate(u); err != nil {
 			lastErr = fmt.Errorf("页面加载失败(%s): %w", u, err)
-			_ = p.Close()
 			continue
 		}
-		tok, err = execRecaptcha(p)
+		if _, err := page.Timeout(20 * time.Second).Element("body"); err != nil {
+			lastErr = fmt.Errorf("页面加载失败(%s): %w", u, err)
+			continue
+		}
+		tok, err = execRecaptcha(page)
 		if err != nil {
 			lastErr = fmt.Errorf("收割失败(%s): %w", u, err)
-			if shot, serr := p.Screenshot(true, nil); serr == nil {
+			if shot, serr := page.Screenshot(true, nil); serr == nil {
 				_ = os.WriteFile(filepath.Join(profileRoot, "recaptcha-debug.png"), shot, 0o644)
 			}
-			_ = p.Close()
 			continue
 		}
-		logf("[recaptcha] 收割页:%s", u)
-		page = p
+		logf("[recaptcha] 收割页:%s(身份 %s)", u, s.key)
 		break
 	}
-	if page == nil {
+	if tok == "" {
+		cancel()
 		cleanup()
 		return "", lastErr
 	}
 	kill := func() {
 		cancel()
 		cleanup()
-		if dir != recaptchaDir {
+		if dir != recaptchaDir && !strings.Contains(dir, string(filepath.Separator)+"_harvest"+string(filepath.Separator)) {
 			_ = os.RemoveAll(dir)
 		}
 	}
-	recaptchaPage, recaptchaKill = page, kill
+	s.page, s.kill = page, kill
 	return tok, nil
 }
 
-// openRecaptchaBrowser 打开收割浏览器:优先持久化目录;目录被强杀残留的孤儿进程锁住时
+// harvestProfileDir 每个身份一个收割配置目录。default 沿用旧的 _recaptcha，
+// 保证升级后未绑定身份的账号不用重新建立收割浏览器。
+func harvestProfileDir(key string) string {
+	if key == "default" || key == "" {
+		return recaptchaDir
+	}
+	return filepath.Join(profileRoot, "_harvest", unsafePath.ReplaceAllString(key, "_"))
+}
+
+// openHarvestBrowser 打开收割浏览器:优先持久化目录;目录被强杀残留的孤儿进程锁住时
 // 清掉重建(丢一次空密码检查的缓存);实在不行退回一次性临时目录。
-func openRecaptchaBrowser(headed bool) (b *rod.Browser, cleanup func(), dir string, err error) {
-	if b, cleanup, err = newBrowser(recaptchaDir, !headed, true); err == nil {
-		return b, cleanup, recaptchaDir, nil
+func openHarvestBrowser(key string, ident *Identity, eg *Egress, headed bool) (b *rod.Browser, cleanup func(), dir string, err error) {
+	dir = harvestProfileDir(key)
+	if b, cleanup, err = newBrowser(dir, !headed, true, ident, eg); err == nil {
+		return b, cleanup, dir, nil
 	}
 	firstErr := err
-	_ = os.RemoveAll(recaptchaDir) // 锁也可能来自目录里的残留文件,能删多少删多少
-	if b, cleanup, err = newBrowser(recaptchaDir, !headed, true); err == nil {
+	_ = os.RemoveAll(dir) // 锁也可能来自目录里的残留文件,能删多少删多少
+	if b, cleanup, err = newBrowser(dir, !headed, true, ident, eg); err == nil {
 		logf("recaptcha 配置目录曾被锁住(疑似强杀残留),已重建: %v", firstErr)
-		return b, cleanup, recaptchaDir, nil
+		return b, cleanup, dir, nil
 	}
 	// 最后的退路:临时目录(这次运行结束删掉,下次启动会再触发一次空密码检查)
 	tmp, terr := os.MkdirTemp("", "fish-recaptcha-")
 	if terr != nil {
 		return nil, nil, "", firstErr
 	}
-	if b, cleanup, err = newBrowser(tmp, !headed, true); err != nil {
+	if b, cleanup, err = newBrowser(tmp, !headed, true, ident, eg); err != nil {
 		_ = os.RemoveAll(tmp)
 		return nil, nil, "", err
 	}
@@ -257,16 +367,21 @@ func execRecaptcha(page *rod.Page) (string, error) {
 	return token, nil
 }
 
+// resetRecaptcha 关闭所有收割会话(测试/退出用)。
 func resetRecaptcha() {
-	if recaptchaKill != nil {
-		recaptchaKill()
-		recaptchaKill = nil
+	harvestPool.mu.Lock()
+	sessions := make([]*harvestSession, 0, len(harvestPool.m))
+	for _, s := range harvestPool.m {
+		sessions = append(sessions, s)
 	}
-	recaptchaPage = nil
-	recaptchaTok = ""
+	harvestPool.m = map[string]*harvestSession{}
+	harvestPool.mu.Unlock()
+	for _, s := range sessions {
+		s.close()
+	}
 }
 
-// Warmup 启动预热:拉起收割浏览器并先取一个 token,让首个合成请求免付冷启动
+// Warmup 启动预热:拉起默认收割浏览器并先取一个 token,让首个合成请求免付冷启动
 // (浏览器启动 + 页面加载 + reCAPTCHA payload 加载,冷启动要 50 秒以上)。
 // RECAPTCHA_KEEPWARM=1 时还会按缓存周期持续换新 token,首请求永远零等待;
 // 代价是每 TTL-10s 打一次 reCAPTCHA 接口,持续跑可能引来风控关注,默认关闭(面板里能随时开关,每轮现读)。

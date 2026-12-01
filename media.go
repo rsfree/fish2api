@@ -53,7 +53,7 @@ import (
 
 // mediaModels 拉取上游可用模型列表(带可用性与 mode 过滤),原样透传给调用方/面板。
 func mediaModels(ctx context.Context, cred *WebCred) (int, []byte, error) {
-	resp, err := upRequest(ctx, "GET", "/tools/image-video/models", webHeaders(cred), nil)
+	resp, err := upRequest(ctx, cred, "GET", "/tools/image-video/models", webHeaders(cred), nil)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -64,7 +64,7 @@ func mediaModels(ctx context.Context, cred *WebCred) (int, []byte, error) {
 
 // mediaEntitlements 查当前账号的图像/视频资格与每日额度。
 func mediaEntitlements(ctx context.Context, cred *WebCred) (int, []byte, error) {
-	resp, err := upRequest(ctx, "GET", "/tools/image-video/entitlements", webHeaders(cred), nil)
+	resp, err := upRequest(ctx, cred, "GET", "/tools/image-video/entitlements", webHeaders(cred), nil)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -85,14 +85,14 @@ type mediaPriceBody struct {
 // mediaPrice 计价:credits 与 pricingVersion 是下单必带(expectedCredits/pricingVersion)。
 func mediaPrice(ctx context.Context, cred *WebCred, body mediaPriceBody) (int, []byte, error) {
 	payload, _ := json.Marshal(body)
-	resp, err := upRequest(ctx, "POST", "/tools/image-video/price", webHeaders(cred), payload)
+	resp, err := upRequest(ctx, cred, "POST", "/tools/image-video/price", webHeaders(cred), payload)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if looksLikeChallenge(resp.StatusCode, resp.Header, b) {
-		d := blockEgress(egressPause())
+		d := blockEgressFor(egressOf(cred), egressPause())
 		return 0, nil, fmt.Errorf("%w(已暂停 %s)", errEgressBlocked, d.Round(time.Second))
 	}
 	return resp.StatusCode, b, nil
@@ -210,7 +210,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			"pricingVersion":  price.PricingVersion,
 		}
 		payload, _ := json.Marshal(genBody)
-		resp, err := upRequest(ctx, "POST", "/tools/image-video/generate", webHeaders(cred), payload)
+		resp, err := upRequest(ctx, cred, "POST", "/tools/image-video/generate", webHeaders(cred), payload)
 		if err != nil {
 			releaseOnce()
 			failUpErr(w, err)
@@ -221,8 +221,8 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		releaseOnce()
 
 		if looksLikeChallenge(resp.StatusCode, resp.Header, b) {
-			d := blockEgress(egressPause())
-			logf("生图上游返回风控挑战页,暂停出站 %s", d.Round(time.Second))
+			d := blockEgressFor(egressOf(cred), egressPause())
+			logf("生图上游返回风控挑战页,暂停该出口 %s", d.Round(time.Second))
 			failRetry(w, http.StatusServiceUnavailable, "上游返回风控挑战页,本机暂停出站,稍后重试", d)
 			return
 		}
@@ -437,7 +437,7 @@ func handleWebMediaStatus(w http.ResponseWriter, r *http.Request) {
 func pollMediaGroup(ctx context.Context, cred *WebCred, groupID string, maxWait time.Duration) any {
 	deadline := time.Now().Add(maxWait)
 	for {
-		resp, err := upRequest(ctx, "GET", "/task/group/"+groupID, webHeaders(cred), nil)
+		resp, err := upRequest(ctx, cred, "GET", "/task/group/"+groupID, webHeaders(cred), nil)
 		if err != nil {
 			return map[string]any{"error": err.Error()}
 		}
@@ -505,7 +505,15 @@ func fetchMediaFile(ctx context.Context, r *http.Request, rawURL string) (*http.
 		return nil, 502, err
 	}
 	dl.Header.Set("Authorization", "Bearer "+cred.Token)
-	resp, err := http.DefaultClient.Do(dl)
+	// 结果文件也是账号态请求：必须和该账号的 API/reCAPTCHA 从同一个出口出去。
+	eg, client, cerr := egresses.forCred(cred)
+	if cerr != nil {
+		return nil, 503, cerr
+	}
+	if d := egressBlockedFor(eg); d > 0 {
+		return nil, 503, fmt.Errorf("%w(还需 %s)", errEgressBlocked, d.Round(time.Second))
+	}
+	resp, err := client.Do(dl)
 	if err != nil {
 		return nil, 502, fmt.Errorf("下载失败: %w", err)
 	}

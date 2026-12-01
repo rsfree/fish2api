@@ -74,10 +74,56 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 | `RECAPTCHA_ALLOW_DOWNLOAD` | `0` | `1` = 找不到浏览器时让 rod 自己下载无头内核；正式镜像自带 Chrome，不需要。 |
 | `LOGIN_NO_SANDBOX` | `0` | `1` = 给浏览器加 `--no-sandbox`。容器里以 root 运行会自动加；受限的本地环境（Chrome 沙箱被拦，表现为页面一建就 EOF）可手动打开。 |
 | `LOGIN_DEBUG` | `0` | `1` = 登录时打印指纹快照、`/user/token` 请求的 recaptcha 长度与响应码，排查评分问题用。 |
+| `EGRESS_FILE` | 与 `accounts.json` 同目录的 `egress.json` | 出口池配置。账号绑定出口后，HTTP、reCAPTCHA、登录浏览器、结果下载全部走该出口；出口不可用即离线，不回落直连。 |
+| `EGRESS_PROBE_INTERVAL_SECONDS` | `900` | 多久探测一次每个出口的真实 IP；供应商把“静态 IP”换了就摘掉对应账号。 |
+| `RECAPTCHA_POOL_MAX` | `6` | 最多常驻几个身份的收割浏览器；超出后回收最久未用的，下次请求冷启动重建。 |
 | `IMAGE_DAILY_LIMIT` ✎ | `3` | 免费号的兜底每日生图张数。实际上限以上游 `entitlements` 的 `dailyImage.limit` 为准；会员（plus/pro）该值为 `null`，不限。用完的号只在生图轮询里跳过，合成（TTS）不受影响。 |
 | `MEMBER_IMAGE_DAILY_LIMIT` ✎ | `0` | 会员号（plus/pro）的每日生图上限；`0` = 不限（与上游 `dailyImage.limit=null` 一致）。想给会员号加一道软上限就填正数。账号行也可手动把某个号标成 free/plus/pro，覆盖上游识别结果。 |
 
 旧的本地模式（在电脑上直接跑、弹窗登录、把 token 推给服务器）已不再维护，相关变量 `PUSH_URL` / `PUSH_KEY`、`LOGIN_HEADLESS`、`LOGIN_TIMEOUT_SECONDS`、`LOGIN_INTERACTIVE_TIMEOUT_SECONDS`、`RECAPTCHA_HEADED`、`TOKEN_REFRESH_MARGIN_SECONDS` 只在那种模式下有用。
+
+## 账号出口与身份隔离
+
+默认所有账号共用本机出口。公网部署、或者号池不止一两个号时，建议一账号一出口：
+
+- **出口**：一个固定 IP，账号绑定后不再更换。HTTP、reCAPTCHA 收割、登录浏览器、带 token 的结果下载都走它；出口不可用就让账号离线，**不会回落直连**（回落等于把账号送回已被标记的 IP）。
+- **身份**：绑定出口时按账号名确定性地生成一套设备外壳（平台、UA、client hints、视口、时区、语言、WebGL、硬件参数），并把 `browser-profile/<账号>` 当成本体。外壳生成后固定；迁移时**必须连 profile 一起搬**，不能在新机器上重新生成。
+- **不复用**：一个出口只能绑一个账号；两个账号共用一个 IP，等于替上游建立账号关联。
+
+Chromium 不支持带认证的代理，所以 `Egress.Proxy` 必须是本机回环上的无认证 shim，认证放在 shim 的下游：
+
+```bash
+# ips-2 这类“单机多 IP”的机器：每 IP 一个 gost listener（8089 是带认证的），
+# 再在回环起一个无认证 shim 给本进程用。
+gost -L http://127.0.0.1:28080 -F http://user:pass@142.4.122.11:1089
+```
+
+`egress.json`（0600，与 `accounts.json` 同目录）示例：
+
+```json
+{
+  "egresses": [
+    {"id": "us-ca-01", "proxy": "http://127.0.0.1:28080", "exit_ip": "142.4.122.11",
+     "region": "us-ca", "timezone": "America/Los_Angeles", "locale": "en-US",
+     "enabled": true, "healthy": true}
+  ]
+}
+```
+
+管理接口（管理员密钥）：
+
+```bash
+curl -X POST $BASE/api/egress -H "Authorization: Bearer $ACCESS_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"us-ca-01","proxy":"http://127.0.0.1:28080","exit_ip":"142.4.122.11","region":"us-ca"}'
+
+curl -X POST $BASE/api/accounts/fish1/bind -H "Authorization: Bearer $ACCESS_KEY" \
+  -H 'Content-Type: application/json' -d '{"egress_id":"us-ca-01"}'
+
+curl -X POST $BASE/api/egress/us-ca-01/probe -H "Authorization: Bearer $ACCESS_KEY"
+```
+
+迁移老账号的顺序（P0 实测有效）：**拷 `browser-profile/<账号>` → 绑出口 → 在新出口做一次登录 → TTS 验证 → 才切流量**。冷 profile + 新 IP 登录会被 reCAPTCHA 拒；暖 profile + 新 IP 登录 200、TTS 200。
 
 ## 部署（Docker Compose）
 

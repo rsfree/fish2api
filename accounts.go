@@ -89,32 +89,37 @@ func jwtExp(token string) float64 {
 // ---------------------------------------------------------------- 账号存储
 
 type Account struct {
-	Name          string    `json:"name"`
-	Email         string    `json:"email"`
-	Password      string    `json:"password,omitempty"`
-	Token         string    `json:"token,omitempty"`
-	Exp           float64   `json:"exp,omitempty"` // 只有 JWT 才有;0 = 不透明 token,有效性靠上游验证
-	UserID        string    `json:"user_id,omitempty"`
-	TeamID        string    `json:"team_id,omitempty"`
-	WorkspaceID   string    `json:"workspace_id,omitempty"`
-	Status        string    `json:"status"`             // ok / no_token / login_failed
-	Provider      string    `json:"provider,omitempty"` // 自动续期方式:"" 密码 / github / google
-	LastLogin     float64   `json:"last_login,omitempty"`
-	LastCheck     float64   `json:"last_check,omitempty"` // 上次向上游验证通过的时间
-	LastError     string    `json:"last_error,omitempty"`
-	CreditOut     *float64  `json:"credit_out,omitempty"` // 额度用完那一刻的余额;非空 = 合成的轮询跳过它,余额涨回来才放回(见 RefreshLoop)
-	ImageDay      string    `json:"image_day,omitempty"`  // 生图计数的本地日期 YYYY-MM-DD;跨天自动归零
-	ImageUsed     int       `json:"image_used,omitempty"` // 当天已下单的图片张数;非会员号 fish 免费档每天 3 张
-	Plan          string    `json:"plan,omitempty"`       // free / plus / pro;来自上游 entitlements
-	PlanOverride  string    `json:"plan_override,omitempty"` // 面板手动指定套餐;空 = 用上游识别结果
-	ImageLimit    *int      `json:"image_limit,omitempty"` // 上游给的每日图片上限;nil 且 EntSync>0 表示不限(会员)
-	EntSync       float64   `json:"ent_sync,omitempty"`   // 上次同步 entitlements 的时间(unix 秒)
+	Name         string   `json:"name"`
+	Email        string   `json:"email"`
+	Password     string   `json:"password,omitempty"`
+	Token        string   `json:"token,omitempty"`
+	Exp          float64  `json:"exp,omitempty"` // 只有 JWT 才有;0 = 不透明 token,有效性靠上游验证
+	UserID       string   `json:"user_id,omitempty"`
+	TeamID       string   `json:"team_id,omitempty"`
+	WorkspaceID  string   `json:"workspace_id,omitempty"`
+	Status       string   `json:"status"`             // ok / no_token / login_failed
+	Provider     string   `json:"provider,omitempty"` // 自动续期方式:"" 密码 / github / google
+	LastLogin    float64  `json:"last_login,omitempty"`
+	LastCheck    float64  `json:"last_check,omitempty"` // 上次向上游验证通过的时间
+	LastError    string   `json:"last_error,omitempty"`
+	CreditOut    *float64 `json:"credit_out,omitempty"`    // 额度用完那一刻的余额;非空 = 合成的轮询跳过它,余额涨回来才放回(见 RefreshLoop)
+	ImageDay     string   `json:"image_day,omitempty"`     // 生图计数的本地日期 YYYY-MM-DD;跨天自动归零
+	ImageUsed    int      `json:"image_used,omitempty"`    // 当天已下单的图片张数;非会员号 fish 免费档每天 3 张
+	Plan         string   `json:"plan,omitempty"`          // free / plus / pro;来自上游 entitlements
+	PlanOverride string   `json:"plan_override,omitempty"` // 面板手动指定套餐;空 = 用上游识别结果
+	// EgressID 绑定的出口；空 = 未绑定，沿用旧的共享出口。绑定后所有上游流量
+	// （HTTP、reCAPTCHA、登录浏览器、结果下载）都强制走它，出口不可用即离线。
+	EgressID string `json:"egress_id,omitempty"`
+	// Identity 设备身份外壳；生成后固定，迁移时跟 browser-profile/<name> 一起搬。
+	Identity   *Identity `json:"identity,omitempty"`
+	ImageLimit *int      `json:"image_limit,omitempty"` // 上游给的每日图片上限;nil 且 EntSync>0 表示不限(会员)
+	EntSync    float64   `json:"ent_sync,omitempty"`    // 上次同步 entitlements 的时间(unix 秒)
 	// ImageBlockedUntil 上游 RISK_DAILY_LIMIT 风控日限额的截止(UTC 次日 0 点);
 	// 在此之前生图轮询跳过它。这不是"免费额度用完",不能记进 ImageUsed。
 	ImageBlockedUntil time.Time `json:"image_blocked_until,omitempty"`
 	// ForceImage 强制参与生图轮询:忽略本地额度与风控挡板。用于"这个号只管生图,
 	// 上游拒也让它每次试"的场景(面板「生图:强制」)。
-	ForceImage bool `json:"force_image,omitempty"`
+	ForceImage    bool      `json:"force_image,omitempty"`
 	lastAttempt   time.Time // 上次自动登录失败的时间,用于退避
 	cooldownUntil time.Time // 上游 429/5xx 后的冷却截止,轮询期间跳过它
 	failStreak    int       // 连续被上游 429/5xx 的次数,决定指数退避档位;一次成功就清零
@@ -130,6 +135,9 @@ type WebCred struct {
 	TeamID      string
 	WorkspaceID string
 	Account     *Account
+	// 出口/身份在建快照时一起拷出来：请求期间账号被重新绑定也不会读到半套状态。
+	EgressID string
+	Identity *Identity
 }
 
 // AccountStore 账号库。账号字段的读写都在 mu 内进行,对外只给快照/视图。
@@ -153,6 +161,10 @@ func NewAccountStore() *AccountStore {
 func (s *AccountStore) Save() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.saveLocked()
+}
+
+func (s *AccountStore) saveLocked() {
 	b, _ := json.MarshalIndent(s, "", "  ")
 	tmp := s.path + ".tmp"
 	err := os.WriteFile(tmp, b, 0o600)
@@ -178,6 +190,51 @@ func (s *AccountStore) Get(name string) *Account {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.find(name)
+}
+
+// Bind 给账号绑定出口并生成/校正身份外壳；egressID 为空表示解绑。
+// 一个出口只能绑一个账号：两个账号共用一个 IP，等于替上游建立账号关联，
+// 这正是这次改造要切断的东西。绑定前还会检查身份与出口的地理位置是否自洽。
+func (s *AccountStore) Bind(name, egressID string) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return nil, fmt.Errorf("账号不存在: %s", name)
+	}
+	if egressID == "" {
+		a.EgressID = ""
+		a.Identity = nil
+		s.saveLocked()
+		return s.view(a), nil
+	}
+	e := egresses.get(egressID)
+	if e == nil {
+		return nil, fmt.Errorf("出口不存在: %s", egressID)
+	}
+	if !e.Enabled {
+		return nil, fmt.Errorf("出口 %s 已停用", egressID)
+	}
+	for _, x := range s.Accounts {
+		if x != a && x.EgressID == egressID {
+			return nil, fmt.Errorf("出口 %s 已绑定账号 %s；一个出口只能给一个账号", egressID, x.Name)
+		}
+	}
+	if a.Identity == nil {
+		a.Identity = newIdentity(a.Name, e)
+	} else {
+		// 不原地改：并发请求可能正持有旧指针，整体换一份保持一致。
+		cp := *a.Identity
+		cp.refreshGeolocation(e)
+		a.Identity = &cp
+	}
+	if err := validateIdentity(a.Identity, e); err != nil {
+		return nil, err
+	}
+	a.EgressID = egressID
+	s.saveLocked()
+	logf("账号 %s 已绑定出口 %s（身份 %s）", name, egressID, identityDigest(a.Identity))
+	return s.view(a), nil
 }
 
 // Add 新增账号,只取 a 的基础字段:name 为空取邮箱前缀;给了 token 则直接可用。返回存下的快照。
@@ -622,7 +679,10 @@ func findAccount(pool []*Account, name string) *Account {
 }
 
 func (s *AccountStore) credOf(a *Account) *WebCred {
-	return &WebCred{Token: a.Token, UserID: a.UserID, TeamID: a.TeamID, WorkspaceID: a.WorkspaceID, Account: a}
+	return &WebCred{
+		Token: a.Token, UserID: a.UserID, TeamID: a.TeamID, WorkspaceID: a.WorkspaceID,
+		Account: a, EgressID: a.EgressID, Identity: a.Identity,
+	}
 }
 
 func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred, error) {
@@ -749,11 +809,12 @@ func (s *AccountStore) view(a *Account) map[string]any {
 		"status": a.Status, "usable": s.usable(a), "credit_out": a.CreditOut != nil, "last_error": a.LastError, "user_id": a.UserID,
 		"image_left": a.imageLeft(), "image_limit": a.imageLimit(), // image_limit=0 表示不限(会员)
 		"plan": a.Plan, "plan_override": a.PlanOverride,
-		"force_image": a.ForceImage,
-		"cooldown_seconds": max(0, int(time.Until(a.cooldownUntil).Seconds())),
+		"force_image":           a.ForceImage,
+		"cooldown_seconds":      max(0, int(time.Until(a.cooldownUntil).Seconds())),
 		"image_blocked_seconds": max(0, int(time.Until(a.ImageBlockedUntil).Seconds())),
-		"team_id": a.TeamID, "workspace_id": a.WorkspaceID,
+		"team_id":               a.TeamID, "workspace_id": a.WorkspaceID,
 		"expires_at": rfc3339(a.Exp), "last_login": rfc3339(a.LastLogin), "last_check": rfc3339(a.LastCheck),
+		"egress_id": a.EgressID, "identity": identityDigest(a.Identity),
 		"seconds_left": nil, "token_preview": "",
 	}
 	if a.Token != "" {
@@ -923,11 +984,9 @@ func (s *AccountStore) staleChecks() []string {
 // RefreshLoop 后台协程:定期验证 token 是否还有效,失效/缺失的账号能自动登录的就重登。
 func (s *AccountStore) RefreshLoop() {
 	for range time.Tick(time.Duration(checkInterval) * time.Second) {
-		if d := egressBlocked(); d > 0 {
-			// 出口正在被 Cloudflare 挑战,验证和重登也走同一个出口,先停一轮,别把风控升级成封禁。
-			logf("上游风控暂停中(还剩 %s),本轮跳过 token 验证与自动重登", d.Round(time.Second))
-			continue
-		}
+		// 出口熔断改成按账号各自的出口判断：被挑战的号这次验证自然失败并记日志，
+		// 其他出口的号照常巡检，不再被一个坏出口连坐。
+
 		for _, name := range s.staleChecks() {
 			if _, err := s.Verify(name); err != nil {
 				logf("账号 %s 的 token 验证: %v", name, err)

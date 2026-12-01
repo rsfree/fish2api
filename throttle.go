@@ -326,6 +326,8 @@ func failCredErr(w http.ResponseWriter, err error) {
 		fail(w, http.StatusTooManyRequests, fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit()))
 	case errors.Is(err, errEgressBlocked):
 		failRetry(w, http.StatusServiceUnavailable, err.Error(), egressBlocked())
+	case errors.Is(err, errEgressUnavailable):
+		fail(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		failRetry(w, http.StatusGatewayTimeout, "排队或上游请求超时", time.Second)
 	case errors.Is(err, context.Canceled):
@@ -343,6 +345,8 @@ func failUpErr(w http.ResponseWriter, err error) {
 		failRetry(w, http.StatusTooManyRequests, err.Error(), busy.retryAfter)
 	case errors.Is(err, errEgressBlocked):
 		failRetry(w, http.StatusServiceUnavailable, err.Error(), egressBlocked())
+	case errors.Is(err, errEgressUnavailable):
+		fail(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		failRetry(w, http.StatusGatewayTimeout, "上游请求超时", time.Second)
 	case errors.Is(err, context.Canceled):

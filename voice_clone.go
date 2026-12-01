@@ -347,7 +347,7 @@ func uploadCloneAudio(ctx context.Context, cred *WebCred, name, ctype string, da
 	payload, _ := json.Marshal(map[string]any{
 		"file_name": name, "file_size": len(data), "content_type": ctype, "kind": "voice",
 	})
-	resp, err := upRequest(ctx, http.MethodPost, "/model/web/upload-url", webHeaders(cred), payload)
+	resp, err := upRequest(ctx, cred, http.MethodPost, "/model/web/upload-url", webHeaders(cred), payload)
 	if err != nil {
 		return "", fmt.Errorf("获取上传地址失败: %w", err)
 	}
@@ -364,7 +364,16 @@ func uploadCloneAudio(ctx context.Context, cred *WebCred, name, ctype string, da
 		return "", errors.New("上传地址响应缺 object_key/upload_url")
 	}
 	method := strings.ToUpper(cmpOr(up.Method, http.MethodPut))
-	req, err := http.NewRequestWithContext(ctx, method, up.UploadURL, bytes.NewReader(data))
+	eg, upClient, cerr := egresses.forCred(cred)
+	if cerr != nil {
+		return "", cerr
+	}
+	if d := egressBlockedFor(eg); d > 0 {
+		return "", fmt.Errorf("%w(还需 %s)", errEgressBlocked, d.Round(time.Second))
+	}
+	uctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(uctx, method, up.UploadURL, bytes.NewReader(data))
 	if err != nil {
 		return "", fmt.Errorf("构造上传请求失败: %w", err)
 	}
@@ -374,7 +383,6 @@ func uploadCloneAudio(ctx context.Context, cred *WebCred, name, ctype string, da
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", ctype)
 	}
-	upClient := &http.Client{Timeout: 120 * time.Second}
 	ur, err := upClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("上传音频失败: %w", err)
@@ -404,7 +412,7 @@ func preflightCloneVoice(ctx context.Context, cred *WebCred, objectKey, name, ct
 			"object_key": objectKey, "file_name": name, "file_size": size, "content_type": ctype,
 		}},
 	})
-	resp, err := upRequest(ctx, http.MethodPost, "/model/web/preflight", webHeaders(cred), payload)
+	resp, err := upRequest(ctx, cred, http.MethodPost, "/model/web/preflight", webHeaders(cred), payload)
 	if err != nil {
 		return "", fmt.Errorf("声音预检失败: %w", err)
 	}
@@ -468,7 +476,7 @@ func createPublicVoice(ctx context.Context, cred *WebCred, preflightID, title st
 	}
 	headers := webHeaders(cred)
 	headers["Content-Type"] = mw.FormDataContentType()
-	resp, err := upRequest(ctx, http.MethodPost, "/model/web/preflight/create", headers, buf.Bytes())
+	resp, err := upRequest(ctx, cred, http.MethodPost, "/model/web/preflight/create", headers, buf.Bytes())
 	if err != nil {
 		return "", fmt.Errorf("创建声音失败: %w", err)
 	}
@@ -497,7 +505,7 @@ func createPublicVoice(ctx context.Context, cred *WebCred, preflightID, title st
 			return "", ctx.Err()
 		case <-time.After(time.Second):
 		}
-		r2, err := upRequest(ctx, http.MethodGet, "/model/"+url.PathEscape(m.ID), webHeaders(cred), nil)
+		r2, err := upRequest(ctx, cred, http.MethodGet, "/model/"+url.PathEscape(m.ID), webHeaders(cred), nil)
 		if err != nil {
 			return "", fmt.Errorf("查询声音状态失败: %w", err)
 		}
