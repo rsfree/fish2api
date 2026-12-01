@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -50,6 +51,10 @@ var (
 
 // cloneAllowPrivate 只给测试用；生产必须为 false。
 var cloneAllowPrivate = false
+
+// cloneRequireConsent 默认关闭：voice 是 URL 就直接克隆。
+// 公开部署建议设 CLONE_REQUIRE_CONSENT=1，强制调用方声明授权。
+var cloneRequireConsent = os.Getenv("CLONE_REQUIRE_CONSENT") == "1"
 
 type cloneEntry struct {
 	VoiceID string    `json:"voice_id"`
@@ -127,7 +132,7 @@ func cloneVoiceForRequest(ctx context.Context, r *http.Request, cred *WebCred, a
 	if strings.TrimSpace(audioURL) == "" {
 		return "", nil
 	}
-	if !consent {
+	if cloneRequireConsent && !consent {
 		return "", errCloneConsent
 	}
 	id, err := voiceFromAudioURL(ctx, cred, audioURL)
@@ -565,8 +570,8 @@ func prepareCloneVoice(w http.ResponseWriter, r *http.Request, in *webTTSRequest
 	if strings.TrimSpace(in.AudioURL) == "" {
 		return true
 	}
-	if !in.Consent {
-		fail(w, 400, "audio_url/voice 克隆需要 consent=true（声明你拥有该音频或已获得说话人授权），或 voice 用 clone:<url>")
+	if cloneRequireConsent && !in.Consent {
+		fail(w, 400, "当前部署开启了 CLONE_REQUIRE_CONSENT：audio_url/voice 克隆需要 consent=true，或 voice 用 clone:<url>")
 		return false
 	}
 	cred, err := resolveCred(r, true, false)

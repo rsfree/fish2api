@@ -41,3 +41,12 @@
 | `voice: "<url>"` 裸 URL 缺 consent 回 400 | PASS（`TestSpeechVoiceURLRequiresConsent`） |
 | `voice` 普通名字/ID、default、逗号多说话人不受影响 | PASS（`TestVoiceFieldCloneParsing`） |
 | 同 URL 的 audio_url 与 voice=clone 共用缓存，不重复建声 | PASS（creates=1） |
+
+## 追加：默认放开裸 URL（CLONE_REQUIRE_CONSENT 开关）
+
+| 判据 | 结果 |
+| --- | --- |
+| 默认 `voice: "<url>"` 直接克隆，不需要 consent | PASS（`TestSpeechAudioURLSynchronous` 第三次请求） |
+| `CLONE_REQUIRE_CONSENT=1` 时裸 URL 缺 consent 回 400 | PASS（`TestSpeechVoiceURLRequiresConsent`） |
+| 严格模式下 `clone:<url>` 仍可免 consent | PASS（原有 `voice=clone` 用例 + 严格模式解析） |
+| 同 URL 三种写法共用缓存，不重复建声 | PASS（creates=1） |

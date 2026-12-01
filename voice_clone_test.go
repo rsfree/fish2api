@@ -110,6 +110,9 @@ func TestCloneVoiceFromAudioURL(t *testing.T) {
 // TestCloneVoiceRequiresConsent 缺 consent 必须在本地拒绝,不碰上游。
 func TestCloneVoiceRequiresConsent(t *testing.T) {
 	resetCloneCacheForTest()
+	oldStrict := cloneRequireConsent
+	cloneRequireConsent = true
+	t.Cleanup(func() { cloneRequireConsent = oldStrict; resetCloneCacheForTest() })
 	cred := &WebCred{Token: "tok"}
 	r := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
 	_, err := cloneVoiceForRequest(context.Background(), r, cred, "https://example.com/a.mp3", false)
@@ -219,6 +222,9 @@ func TestCloneVoiceVerificationRequired(t *testing.T) {
 
 // TestPrepareCloneVoiceConsent400 入口层缺 consent 必须直接 400。
 func TestPrepareCloneVoiceConsent400(t *testing.T) {
+	oldStrict := cloneRequireConsent
+	cloneRequireConsent = true
+	t.Cleanup(func() { cloneRequireConsent = oldStrict })
 	rec := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
 	in := webDefaults()
@@ -238,8 +244,15 @@ func TestSpeechAudioURLSynchronous(t *testing.T) {
 	resetCloneCacheForTest()
 	ttsCache.clear()
 	oldAllow := cloneAllowPrivate
+	oldStrict := cloneRequireConsent
 	cloneAllowPrivate = true
-	t.Cleanup(func() { cloneAllowPrivate = oldAllow; resetCloneCacheForTest(); ttsCache.clear() })
+	cloneRequireConsent = false
+	t.Cleanup(func() {
+		cloneAllowPrivate = oldAllow
+		cloneRequireConsent = oldStrict
+		resetCloneCacheForTest()
+		ttsCache.clear()
+	})
 
 	audioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/mpeg")
@@ -330,6 +343,24 @@ func TestSpeechAudioURLSynchronous(t *testing.T) {
 		t.Fatalf("同 URL 的 voice=clone 不应重复建声,得到 %d", creates)
 	}
 	mu.Unlock()
+
+	// 默认（cloneRequireConsent=false）裸 URL 也允许，仍需命中同一缓存。
+	body3 := fmt.Sprintf(`{"model":"s2.1-pro","input":"同步克隆测试3","voice":%q,"response_format":"mp3"}`, audioSrv.URL+"/v.mp3")
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(body3))
+	req3.Header.Set("Content-Type", "application/json")
+	handleOpenAISpeech(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("裸 voice URL 默认应 200,得到 %d: %s", rec3.Code, rec3.Body.String())
+	}
+	if rec3.Body.String() != "AUDIO-BYTES" {
+		t.Fatalf("裸 voice URL 应回音频,得到 %q", rec3.Body.String())
+	}
+	mu.Lock()
+	if creates != 1 {
+		t.Fatalf("同 URL 的裸 voice 不应重复建声,得到 %d", creates)
+	}
+	mu.Unlock()
 }
 
 func TestVoiceFieldCloneParsing(t *testing.T) {
@@ -355,6 +386,9 @@ func TestVoiceFieldCloneParsing(t *testing.T) {
 }
 
 func TestSpeechVoiceURLRequiresConsent(t *testing.T) {
+	oldStrict := cloneRequireConsent
+	cloneRequireConsent = true
+	t.Cleanup(func() { cloneRequireConsent = oldStrict })
 	t.Setenv("FISH_WEB_TOKEN", "tok")
 	oldStore := store
 	store = NewAccountStore()

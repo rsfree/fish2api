@@ -230,10 +230,11 @@ OpenAI 的 `instructions` 字段 Fish 没有对应功能，会被忽略；要控
 
 - 服务端下载 `audio_url`（10–210s、≤50MB），在当前账号下创建一个 **public / fast** 声音，再用它的 `voice_id` 合成。第一次约 20–40s；同一 URL 24h 内存缓存，重启后丢失。
 - 也兼容只暴露 `voice` 字段的客户端：
-  - `"voice": "clone:https://example.com/ref.mp3"`：`clone:` 前缀显式声明授权，不需要额外字段；
-  - `"voice": "https://example.com/ref.mp3"` + `"consent": true`：裸 URL 也可以。
+  - **默认**：`"voice": "https://example.com/ref.mp3"` 直接按 URL 克隆，不需要额外字段；
+  - `"voice": "clone:https://example.com/ref.mp3"`：显式声明授权，严格模式下用这个；
   - 普通声音名/ID、`default`、逗号分隔多说话人不受影响；`audio_url` 优先于 `voice`。
-- `consent=true` 表示你拥有该音频或已获得说话人授权；`clone:` 前缀等价于该声明。公开声音所有人可见、可用，请只在有授权时使用。
+- 公开部署建议设 `CLONE_REQUIRE_CONSENT=1`：此时裸 URL 必须配 `consent=true`，或用 `clone:` 前缀。默认关闭是为了兼容只传 `voice` 的客户端。
+- **风险**：创建 public 声音时上游会要求勾“我有权分享此声音”，网关会替调用方勾选。默认放开意味着调用方传任意 URL 都会以你的账号发布公开声音；滥用可能导致账号被投诉/封禁，公开服务请开启严格模式。
 - SSRF 防护：只允许 http/https，拒绝私网/回环/CGNAT/链路本地，不走代理，最多 5 次重定向。
 - `/api/tts`（API key 模式）收到 `audio_url` 回 400；该模式要用官方 `references`（需 API 积分）。
 - 经 new-api 转发时字段要放 `metadata`：`{"metadata":{"audio_url":"...","consent":true}}`。
