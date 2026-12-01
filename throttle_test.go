@@ -432,3 +432,81 @@ func TestPickImageReportsQuotaExhausted(t *testing.T) {
 		t.Fatalf("额度用完应回 429,得到 %d", rec.Code)
 	}
 }
+
+// 会员号(plus/pro)上游 dailyImage.limit=null:本地不能拿 3 张/天去卡它。
+func TestMemberImageQuotaUnlimited(t *testing.T) {
+	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
+	t.Setenv("IMAGE_DAILY_LIMIT", "3")
+	s := NewAccountStore()
+	today := time.Now().Format("2006-01-02")
+	s.Accounts = []*Account{{
+		Name: "vip", Token: "tok", Status: "ok", Plan: "plus",
+		EntSync: float64(time.Now().Unix()), ImageDay: today, ImageUsed: 99,
+	}}
+
+	if got := s.Accounts[0].imageLeft(); got != -1 {
+		t.Fatalf("会员应不限每日张数(-1),得到 %d", got)
+	}
+	s.MarkImageExhausted("vip")
+	if s.Accounts[0].ImageUsed != 99 {
+		t.Fatalf("会员不该被 FREE_IMAGE_DAILY_LIMIT 记满,得到 %d", s.Accounts[0].ImageUsed)
+	}
+	if _, err := s.PickImage(""); err != nil {
+		t.Fatalf("会员应始终可选: %v", err)
+	}
+
+	// 同一规则下免费号仍是 3 张/天
+	free := &Account{Name: "free", Token: "tok", Status: "ok", Plan: "free"}
+	if got := free.imageLeft(); got != 3 {
+		t.Fatalf("免费号应剩 3 张,得到 %d", got)
+	}
+}
+
+// RISK_DAILY_LIMIT 挡的是生图,不能连带停掉合成。
+func TestRiskDailyLimitBlocksImageOnly(t *testing.T) {
+	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
+	s := NewAccountStore()
+	s.Accounts = []*Account{{Name: "a", Token: "tok", Status: "ok", Plan: "plus", EntSync: float64(time.Now().Unix())}}
+
+	until := s.BlockImageToday("a")
+	if !until.After(time.Now()) {
+		t.Fatalf("风控日限额应挡到未来,得到 %s", until)
+	}
+	if _, err := s.PickImage(""); !errors.Is(err, errNoImageQuota) {
+		t.Fatalf("被风控限额的号不应被生图选中,得到 %v", err)
+	}
+	if _, err := s.Pick("", true); err != nil {
+		t.Fatalf("风控限额不应影响合成选号: %v", err)
+	}
+}
+
+// 手动解冻要清掉所有"被跳过"的状态。
+func TestThawClearsAllFreezeState(t *testing.T) {
+	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
+	t.Setenv("ACCOUNT_COOLDOWN_SECONDS", "30")
+	s := NewAccountStore()
+	bal := 10.0
+	s.Accounts = []*Account{{
+		Name: "a", Token: "tok", Status: "ok",
+		ImageDay: time.Now().Format("2006-01-02"), ImageUsed: 3, CreditOut: &bal,
+	}}
+	s.Penalize("a", time.Minute, true)
+	s.BlockImageToday("a")
+
+	if !s.Thaw("a") {
+		t.Fatal("存在的账号应解冻成功")
+	}
+	a := s.Accounts[0]
+	if !a.cooldownUntil.IsZero() || a.failStreak != 0 {
+		t.Fatalf("冷却/退避应清零,得到 %+v", a)
+	}
+	if a.ImageUsed != 0 || !a.ImageBlockedUntil.IsZero() {
+		t.Fatalf("生图计数/风控限额应清零,得到 used=%d blocked=%s", a.ImageUsed, a.ImageBlockedUntil)
+	}
+	if a.CreditOut != nil {
+		t.Fatalf("额度用完标记应清除,得到 %v", *a.CreditOut)
+	}
+	if s.Thaw("missing") {
+		t.Fatal("不存在的账号不应返回 true")
+	}
+}

@@ -14,7 +14,7 @@ fish2api 是一个用 Docker 部署的 Fish Audio 网关。它把 [fish.audio](h
 - Fish 官方接口同款：`/compat/v1/audio/speech`、`/model`，原来直连 `api.fish.audio` 的插件换个地址和 key 就能用；允许浏览器跨域调用
 - 图像/视频：`POST /api/web/media`，封装网页「图像与视频」工具；视频要 plus 套餐
 - 官方 API 模式：`POST /api/tts`，用 Fish 官方 API key，扣 API 积分
-- 多账号：可用账号间轮询；被上游限流或报错的账号冷却一段时间；额度用完的账号自动跳过、余额恢复后放回；每 10 分钟向上游验证 token，失效的提前踢掉；邮箱密码 / GitHub / Google 登录的账号都能自动续期（密码登录在无头 Chrome 里完成）
+- 多账号：可用账号间轮询；被上游限流或报错的账号冷却一段时间；额度用完的账号自动跳过、余额恢复后放回；会员号按上游 `entitlements` 不限生图张数；面板每行可「解冻」，清冷却/计数/风控限额/额度标记；每 10 分钟向上游验证 token，失效的提前踢掉；邮箱密码 / GitHub / Google 登录的账号都能自动续期（密码登录在无头 Chrome 里完成）
 - 远程登录：面板里点「远程登录」，登录页实时投到浏览器画布上，人在画面里直接输账号密码 / 过验证码，成功后自动抓 token 保存（密码自动登录被风控拦时的兜底）
 - 结果缓存：同文字 + 同声音 + 同参数直接回放，不扣额度、秒回
 - 请求记录：每次合成谁调的、用了哪个账号、成没成功、花了多久，都能在面板查和汇总；缓存里还在的音频能回放
@@ -74,7 +74,7 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 | `RECAPTCHA_ALLOW_DOWNLOAD` | `0` | `1` = 找不到浏览器时让 rod 自己下载无头内核；正式镜像自带 Chrome，不需要。 |
 | `LOGIN_NO_SANDBOX` | `0` | `1` = 给浏览器加 `--no-sandbox`。容器里以 root 运行会自动加；受限的本地环境（Chrome 沙箱被拦，表现为页面一建就 EOF）可手动打开。 |
 | `LOGIN_DEBUG` | `0` | `1` = 登录时打印指纹快照、`/user/token` 请求的 recaptcha 长度与响应码，排查评分问题用。 |
-| `IMAGE_DAILY_LIMIT` ✎ | `3` | 每个账号每天能出几张图。fish 非会员免费档是 3 张/天；会员号按实际调高。用完的号在生图轮询里自动跳过，合成（TTS）不受影响。 |
+| `IMAGE_DAILY_LIMIT` ✎ | `3` | 免费号的兜底每日生图张数。实际上限以上游 `entitlements` 的 `dailyImage.limit` 为准；会员（plus/pro）该值为 `null`，不限。用完的号只在生图轮询里跳过，合成（TTS）不受影响。 |
 
 旧的本地模式（在电脑上直接跑、弹窗登录、把 token 推给服务器）已不再维护，相关变量 `PUSH_URL` / `PUSH_KEY`、`LOGIN_HEADLESS`、`LOGIN_TIMEOUT_SECONDS`、`LOGIN_INTERACTIVE_TIMEOUT_SECONDS`、`RECAPTCHA_HEADED`、`TOKEN_REFRESH_MARGIN_SECONDS` 只在那种模式下有用。
 
@@ -125,7 +125,8 @@ curl -X POST https://tts.example.com/api/web/tts \
 - **自动续期**：token 失效后按账号的「续期方式」重新登录。
   - **邮箱密码**（`provider` 留空、填了密码）：无头 Chromium 按真人节奏填表并提交，服务器上也能用，不需要显示器，也不需要先拷配置目录。
   - **GitHub / Google**（`provider` 设成 github / google）：服务用无头浏览器重走一遍 OAuth。服务器上没法弹窗，要先在电脑上用这个账号登录一次，把配置目录 `browser-profile/<账号名>` 拷到服务器的 `/data/browser-profile/` 下；里面的登录态一般能撑几个月。
-- **生图额度**：图像/视频生成按「每号每天 N 张」计（`IMAGE_DAILY_LIMIT`，默认 3，对应 fish 非会员免费档）。成功下单即计数，跨天自动归零；上游回 `FREE_IMAGE_DAILY_LIMIT_REACHED` 时把该号当天直接记满并换号重试。额度用完的号只在生图里被跳过，合成照常使用。
+- **生图额度**：以上游 `GET /tools/image-video/entitlements` 的 `dailyImage` 为准，每小时同步一次。免费号 `limit=3`；会员（plus/pro）`limit=null`，**不限每日张数**，本地不会再用 3 张去卡它。上游回 `FREE_IMAGE_DAILY_LIMIT_REACHED` 时把该号当天记满并换号重试。
+- **风控日限额**：上游回 `RISK_DAILY_LIMIT`（zero-pay 会员、IP 聚集等会命中，与每日张数无关）时，只停该号的生图到 UTC 次日 0 点（北京 08:00），不占免费额度、不影响合成；面板显示「风控限额」，可手动「解冻」强试。
 - **上游限流**：合成与生图两条路径都会在 429/5xx 后冷却该号（`ACCOUNT_COOLDOWN_SECONDS` 为基数，连续失败指数退避，本地封顶 `ACCOUNT_COOLDOWN_MAX_SECONDS`，优先遵守 `Retry-After`），402 则按额度用完摘除。冷却只影响轮询，`X-Account` 指定的请求不受影响。面板账号页会显示冷却剩余时间，并支持「清冷却」立刻解除。
 - **日配额不算限流**：上游回 `FREE_IMAGE_DAILY_LIMIT_REACHED` / `RISK_DAILY_LIMIT` 时只把该号当天生图记满并换号，**不进冷却**（当天不会恢复，冷却只会连带停掉它的合成）。一次请求内最多换 2 个号再返回。
 - **请求节奏**：默认不做事先限速——`ACCOUNT_MAX_CONCURRENCY=0`（不限并发）、`ACCOUNT_MIN_INTERVAL_MS=0`（不排间隔）。线上瓶颈是上游日配额而非瞬时并发，事先限速只会压吞吐；被真正限流时由冷却兜底。要恢复旧的反封控节奏，把这两个变量设回 `1` / `1200` 即可。上游回 Cloudflare 挑战页时仍会全局暂停出站 `EGRESS_PAUSE_SECONDS`，避免把挑战升级成封禁。
@@ -493,7 +494,8 @@ curl https://new-api.example.com/v1/audio/speech \
 
 - **结果缓存**：同一段文字 + 同一个声音 + 同样参数，直接回放上次的音频（响应头 `X-Cache: HIT`），不打上游、不扣额度、也不取人机验证。没指定声音的请求不缓存。想每次都重新生成就改文字/参数，或在设置里把缓存上限设成 `0`。
 - **后台验证**：每 `TOKEN_VERIFY_INTERVAL_SECONDS` 向上游验证一次各账号的 token，提前踢掉失效的。
-- **失败冷却**：账号被上游 429 或 5xx 时，按 `ACCOUNT_COOLDOWN_SECONDS` 为基数指数退避（连续失败 30s → 60s → 120s …，本地封顶 `ACCOUNT_COOLDOWN_MAX_SECONDS`，默认 300s），并优先遵守上游 `Retry-After`。面板账号页显示剩余冷却时间，可手动「清冷却」；日配额类错误不触发冷却。
+- **失败冷却**：账号被上游 429 或 5xx 时，按 `ACCOUNT_COOLDOWN_SECONDS` 为基数指数退避（连续失败 30s → 60s → 120s …，本地封顶 `ACCOUNT_COOLDOWN_MAX_SECONDS`，默认 300s），并优先遵守上游 `Retry-After`。面板账号页显示剩余冷却时间；日配额类错误不触发冷却。
+- **手动解冻**：面板账号页每行都有「解冻」按钮（`POST /api/accounts/{name}/thaw`），一次清掉冷却、退避档位、当天生图计数、风控日限额与「额度用完」标记，并让下次刷新重新拉上游额度。号池里任何"被跳过"的状态都有人工出口，不用重启容器。
 - **额度用完**：上游对合成回 402 时记下这个账号当时的余额，之后合成的轮询跳过它（面板账号页显示「额度用完」）；后台每 6 小时看一次它的余额，比用完时多了（下个周期发了额度，或充了值）就自动放回。`X-Account` 指定的请求、图像和视频不受影响。
 - **人机验证**：容器启动时先预热，取到的验证复用 `RECAPTCHA_TTL_SECONDS` 秒，被上游判过期就自动换新重试一次。
 

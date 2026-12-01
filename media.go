@@ -238,9 +238,14 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 		quota := isQuotaCode(ue.Code)
 
 		if cred.Account != nil && quota {
-			store.MarkImageExhausted(cred.Account.Name)
+			if ue.Code == "RISK_DAILY_LIMIT" {
+				until := store.BlockImageToday(cred.Account.Name)
+				logf("账号 %s 命中上游风控日限额,生图挡到 %s(%s)", cred.Account.Name, until.Local().Format("01-02 15:04"), ue.Code)
+			} else {
+				store.MarkImageExhausted(cred.Account.Name)
+				logf("账号 %s 今日生图额度已用完(%s),换号重试", cred.Account.Name, ue.Code)
+			}
 			store.Save()
-			logf("账号 %s 今日生图额度/风控限额已触顶(%s),换号重试", cred.Account.Name, ue.Code)
 		}
 		// 限流与故障:按连续失败次数指数退避,并优先听上游 Retry-After。
 		if cred.Account != nil && !quota && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
@@ -507,8 +512,10 @@ func fetchMediaFile(ctx context.Context, r *http.Request, rawURL string) (*http.
 	return resp, 200, nil
 }
 
-// isQuotaCode 上游的日配额类错误码:当天不会恢复,不能按限流去冷却。
-// 这类错误应标记账号当天生图耗尽并换号,而不是把整个账号(含 TTS)停掉。
+// isQuotaCode 上游的日配额类错误码,当天不会恢复,不能按限流去冷却:
+//   - FREE_IMAGE_DAILY_LIMIT_REACHED:免费号的 3 张/天用完,记满 ImageUsed;
+//   - RISK_DAILY_LIMIT:风控日限额(会员也会命中,如 zero-pay 订阅 / IP 聚集),
+//     不占免费额度,挡到 UTC 次日 0 点即可。
 func isQuotaCode(code string) bool {
 	switch code {
 	case "FREE_IMAGE_DAILY_LIMIT_REACHED", "RISK_DAILY_LIMIT":

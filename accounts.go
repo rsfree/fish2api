@@ -11,6 +11,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -104,6 +105,12 @@ type Account struct {
 	CreditOut     *float64  `json:"credit_out,omitempty"` // 额度用完那一刻的余额;非空 = 合成的轮询跳过它,余额涨回来才放回(见 RefreshLoop)
 	ImageDay      string    `json:"image_day,omitempty"`  // 生图计数的本地日期 YYYY-MM-DD;跨天自动归零
 	ImageUsed     int       `json:"image_used,omitempty"` // 当天已下单的图片张数;非会员号 fish 免费档每天 3 张
+	Plan          string    `json:"plan,omitempty"`       // free / plus / pro;来自上游 entitlements
+	ImageLimit    *int      `json:"image_limit,omitempty"` // 上游给的每日图片上限;nil 且 EntSync>0 表示不限(会员)
+	EntSync       float64   `json:"ent_sync,omitempty"`   // 上次同步 entitlements 的时间(unix 秒)
+	// ImageBlockedUntil 上游 RISK_DAILY_LIMIT 风控日限额的截止(UTC 次日 0 点);
+	// 在此之前生图轮询跳过它。这不是"免费额度用完",不能记进 ImageUsed。
+	ImageBlockedUntil time.Time `json:"image_blocked_until,omitempty"`
 	lastAttempt   time.Time // 上次自动登录失败的时间,用于退避
 	cooldownUntil time.Time // 上游 429/5xx 后的冷却截止,轮询期间跳过它
 	failStreak    int       // 连续被上游 429/5xx 的次数,决定指数退避档位;一次成功就清零
@@ -250,17 +257,35 @@ func (s *AccountStore) Invalidate(name, reason string) {
 	s.dropStickyLocked(name)
 }
 
-// imageDailyLimit 每个号每天能出的图数。fish 免费档(非会员)是 3 张/天,会员更高;
-// 上游额度规则变了就改这个值,不用动代码。
+// imageDailyLimit 未知套餐的兜底每日图片上限(fish 免费档 3 张/天);上游规则变了改环境变量即可。
 func imageDailyLimit() int { return envInt("IMAGE_DAILY_LIMIT", 3) }
 
-// imageLeft 今天还剩几张。只读:跨天时按日期过滤,不改字段(写盘发生在 NoteImageGenerated)。
+// imageLimit 该账号的每日图片上限;0 = 不限。以上游 entitlements 为准 ——
+// 会员(plus/pro)的 dailyImage.limit 是 null,不能拿免费档的 3 张去卡它。
+func (a *Account) imageLimit() int {
+	if a.ImageLimit != nil {
+		return *a.ImageLimit
+	}
+	if a.EntSync > 0 { // 同步过、limit 仍为 null:上游明确不限
+		return 0
+	}
+	if a.Plan == "plus" || a.Plan == "pro" {
+		return 0
+	}
+	return imageDailyLimit()
+}
+
+// imageLeft 今天还剩几张;-1 = 不限。只读:跨天时按日期过滤,不改字段(写盘发生在 NoteImageGenerated)。
 func (a *Account) imageLeft() int {
+	lim := a.imageLimit()
+	if lim <= 0 {
+		return -1
+	}
 	used := 0
 	if a.ImageDay == time.Now().Format("2006-01-02") {
 		used = a.ImageUsed
 	}
-	if left := imageDailyLimit() - used; left > 0 {
+	if left := lim - used; left > 0 {
 		return left
 	}
 	return 0
@@ -286,6 +311,7 @@ func (s *AccountStore) NoteImageGenerated(name string, n int) {
 
 // MarkImageExhausted 上游明确回「今日免费额度用完」时调用:直接把今天记满,
 // 生图轮询不再选它(TTS 不受影响 —— 两条额度的口径不同)。
+// 会员号(imageLimit=0)不受这个码影响:上游对会员的 dailyImage.limit 是 null。
 func (s *AccountStore) MarkImageExhausted(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -293,7 +319,25 @@ func (s *AccountStore) MarkImageExhausted(name string) {
 	if a == nil {
 		return
 	}
-	a.ImageDay, a.ImageUsed = time.Now().Format("2006-01-02"), imageDailyLimit()
+	lim := a.imageLimit()
+	if lim <= 0 {
+		return
+	}
+	a.ImageDay, a.ImageUsed = time.Now().Format("2006-01-02"), lim
+}
+
+// BlockImageToday 上游回 RISK_DAILY_LIMIT(风控日限额)时调用:挡到 UTC 次日 0 点。
+// 这个码对会员也会出现(zero-pay 订阅 / IP 聚集),它不占免费额度,不能记 ImageUsed。
+func (s *AccountStore) BlockImageToday(name string) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return time.Time{}
+	}
+	now := time.Now().UTC()
+	a.ImageBlockedUntil = time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+	return a.ImageBlockedUntil
 }
 
 // Penalize 上游 429/5xx 后给账号加冷却:以 ACCOUNT_COOLDOWN_SECONDS 为基数,连续 429 按 2 倍指数退避,
@@ -362,6 +406,26 @@ func (s *AccountStore) ClearCooldown(name string) bool {
 	return true
 }
 
+// Thaw 手动解冻:清冷却、退避档位、当天生图计数、风控日限额与"额度用完"标记。
+// 面板「解冻」用 —— 号池里任何一个"被跳过"的状态都该有一个人工出口。
+func (s *AccountStore) Thaw(name string) bool {
+	s.mu.Lock()
+	a := s.find(name)
+	if a == nil {
+		s.mu.Unlock()
+		return false
+	}
+	a.failStreak = 0
+	a.cooldownUntil = time.Time{}
+	a.ImageDay, a.ImageUsed = "", 0
+	a.ImageBlockedUntil = time.Time{}
+	a.CreditOut = nil
+	a.EntSync = 0 // 下次刷新重新拉上游真实额度
+	s.mu.Unlock()
+	s.Save()
+	return true
+}
+
 // SetCreditOut 上游说额度用完(402)时调用:记下此刻余额,合成的轮询从此跳过它;用 X-Account 指定名字的请求不受影响。
 func (s *AccountStore) SetCreditOut(name string, bal float64) {
 	s.mu.Lock()
@@ -386,6 +450,66 @@ func (s *AccountStore) CreditBack(name string, bal float64) bool {
 		s.Save()
 	}
 	return back
+}
+
+// entSyncEvery 上游套餐/额度同步周期。每日额度变化不频繁,一小时一次足够。
+const entSyncEvery = time.Hour
+
+// entDue 距上次同步超过周期的可用账号凭证快照;取出即记为已同步。
+func (s *AccountStore) entDue() []*WebCred {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := float64(time.Now().Unix())
+	var out []*WebCred
+	for _, a := range s.Accounts {
+		if !s.usable(a) || (a.EntSync > 0 && now-a.EntSync < entSyncEvery.Seconds()) {
+			continue
+		}
+		a.EntSync = now
+		out = append(out, s.credOf(a))
+	}
+	return out
+}
+
+// SyncEntitlements 拉上游的套餐与每日图片额度写回账号。会员的 dailyImage.limit 是 null,
+// 表示不限 —— 不能再用本地写死的 3 张去卡它;免费号以 limit=3 为准。
+func (s *AccountStore) SyncEntitlements(cred *WebCred) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	status, body, err := mediaEntitlements(ctx, cred)
+	if err != nil {
+		return err
+	}
+	if status != 200 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	var d struct {
+		Plan       string `json:"plan"`
+		DailyImage struct {
+			Limit *int `json:"limit"`
+			Used  int  `json:"used"`
+		} `json:"dailyImage"`
+	}
+	if err := json.Unmarshal(body, &d); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(cred.Account.Name)
+	if a == nil {
+		return nil
+	}
+	if d.Plan == "free" && d.DailyImage.Limit == nil {
+		// 接口没给 limit:免费号按本地兜底,不能误判成不限
+		lim := imageDailyLimit()
+		a.ImageLimit = &lim
+	} else {
+		a.ImageLimit = d.DailyImage.Limit
+	}
+	a.Plan = d.Plan
+	a.ImageDay = time.Now().Format("2006-01-02")
+	a.ImageUsed = d.DailyImage.Used
+	return nil
 }
 
 // creditProbes 额度用完、且距上次看余额已过 creditProbeEvery 的账号的凭证快照;取出即记为已看。
@@ -479,7 +603,8 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred,
 		if !s.usable(x) || (spend && x.CreditOut != nil) {
 			continue
 		}
-		if image && x.imageLeft() <= 0 { // 今天 N 张已经用完,留给 TTS 和其他号
+		if image && (x.imageLeft() == 0 || now.Before(x.ImageBlockedUntil)) {
+			// 今天免费张数已用完,或上游风控日限额未解:留给 TTS 和其他号
 			quotaOut++
 			continue
 		}
@@ -579,8 +704,10 @@ func (s *AccountStore) view(a *Account) map[string]any {
 	v := map[string]any{
 		"name": a.Name, "email": a.Email, "has_password": a.Password != "", "provider": a.Provider,
 		"status": a.Status, "usable": s.usable(a), "credit_out": a.CreditOut != nil, "last_error": a.LastError, "user_id": a.UserID,
-		"image_left": a.imageLeft(), "image_limit": imageDailyLimit(),
+		"image_left": a.imageLeft(), "image_limit": a.imageLimit(), // image_limit=0 表示不限(会员)
+		"plan": a.Plan,
 		"cooldown_seconds": max(0, int(time.Until(a.cooldownUntil).Seconds())),
+		"image_blocked_seconds": max(0, int(time.Until(a.ImageBlockedUntil).Seconds())),
 		"team_id": a.TeamID, "workspace_id": a.WorkspaceID,
 		"expires_at": rfc3339(a.Exp), "last_login": rfc3339(a.LastLogin), "last_check": rfc3339(a.LastCheck),
 		"seconds_left": nil, "token_preview": "",
@@ -765,6 +892,11 @@ func (s *AccountStore) RefreshLoop() {
 		for _, c := range s.creditProbes() { // 额度用完的号:看一眼余额,涨回来了就放回轮询
 			if bal, ok := packageBalance(c); ok && s.CreditBack(c.Account.Name, bal) {
 				logf("账号 %s 余额涨回 %.0f,放回轮询", c.Account.Name, bal)
+			}
+		}
+		for _, c := range s.entDue() { // 同步套餐与每日生图额度:会员 limit=null 不限,免费号 limit=3
+			if err := s.SyncEntitlements(c); err != nil {
+				logf("账号 %s 同步生图额度失败: %v", c.Account.Name, err)
 			}
 		}
 		if !hasBrowser {

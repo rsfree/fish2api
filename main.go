@@ -993,6 +993,18 @@ func handleAccountCooldownClear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "name": name})
 }
 
+// handleAccountThaw 手动解冻账号:清冷却、退避档位、当天生图计数、风控日限额与额度用完标记。
+// 号池里任何"被跳过"的状态都该有人工出口,不用重启容器。
+func handleAccountThaw(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !store.Thaw(name) {
+		fail(w, 404, "账号不存在: "+name)
+		return
+	}
+	logf("账号 %s 已被手动解冻(冷却/生图计数/风控限额/额度用完标记已清零)", name)
+	writeJSON(w, 200, map[string]any{"ok": true, "name": name})
+}
+
 func handleAccountAdd(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Account          // name / email / password / token / team_id / workspace_id
@@ -1138,6 +1150,7 @@ func main() {
 	mux.HandleFunc("GET /api/accounts/{name}/remote/ws", handleRemoteLogin) // 远程浏览器登录(画面推送 + 输入回传)
 	mux.HandleFunc("PATCH /api/accounts/{name}", handleAccountPatch)
 	mux.HandleFunc("POST /api/accounts/{name}/cooldown/clear", handleAccountCooldownClear)
+	mux.HandleFunc("POST /api/accounts/{name}/thaw", handleAccountThaw)
 	mux.HandleFunc("PUT /api/accounts/{name}/token", handleAccountToken)
 	mux.HandleFunc("DELETE /api/accounts/{name}", handleAccountDelete)
 	mux.HandleFunc("GET /api/web/media/models", handleWebMediaModels)
