@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -146,6 +147,70 @@ func TestEgressBreakerIsPerEgress(t *testing.T) {
 	}
 	if egressBlocked() != 0 {
 		t.Fatal("全局熔断不应被单出口触发")
+	}
+}
+
+func TestPickSkipsAccountsWithDeadEgress(t *testing.T) {
+	s := testEgressStore(t)
+	if _, err := s.Upsert(Egress{ID: "good", Proxy: "http://127.0.0.1:28080"}); err != nil {
+		t.Fatal(err)
+	}
+	old := store
+	ast := &AccountStore{
+		path:   filepath.Join(t.TempDir(), "accounts.json"),
+		sticky: map[string]stickyPick{},
+		Accounts: []*Account{
+			{Name: "bad", Token: "t1", Status: "ok", EgressID: "missing"},
+			{Name: "good", Token: "t2", Status: "ok", EgressID: "good"},
+			{Name: "direct", Token: "t3", Status: "ok"},
+		},
+	}
+	store = ast
+	t.Cleanup(func() { store = old })
+
+	for i := 0; i < 8; i++ {
+		c, err := ast.Pick("", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Account.Name == "bad" {
+			t.Fatal("出口缺失的账号不应进入轮询")
+		}
+	}
+
+	ast.Accounts = []*Account{{Name: "only-bad", Token: "t", Status: "ok", EgressID: "missing"}}
+	if _, err := ast.Pick("", false); !errors.Is(err, errNoEgressAccount) {
+		t.Fatalf("全部出口不可用时应返回明确错误，得到 %v", err)
+	}
+}
+
+func TestPickSkipsQuarantined(t *testing.T) {
+	testEgressStore(t)
+	old := store
+	ast := &AccountStore{
+		path:   filepath.Join(t.TempDir(), "accounts.json"),
+		sticky: map[string]stickyPick{},
+		Accounts: []*Account{
+			{Name: "flagged", Token: "t1", Status: "ok", Quarantine: true},
+			{Name: "healthy", Token: "t2", Status: "ok"},
+		},
+	}
+	store = ast
+	t.Cleanup(func() { store = old })
+
+	for i := 0; i < 6; i++ {
+		c, err := ast.Pick("", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Account.Name == "flagged" {
+			t.Fatal("被隔离的账号不应进入轮询")
+		}
+	}
+	ast.Accounts = []*Account{{Name: "flagged", Token: "t", Status: "ok", Quarantine: true}}
+	_, err := ast.Pick("", false)
+	if err == nil || !strings.Contains(err.Error(), "隔离") {
+		t.Fatalf("全部隔离时应返回明确提示，得到 %v", err)
 	}
 }
 

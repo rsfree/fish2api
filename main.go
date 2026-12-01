@@ -353,7 +353,13 @@ func resolveCred(r *http.Request, spend, image bool) (*WebCred, error) {
 		cred, err = store.PickFor(affinity, name, spend, false)
 	}
 	if err == nil {
-		recOf(r).Account = cred.Account.Name // 请求记录里记下实际用的账号(见 admin.go)
+		// 请求记录里记下实际用的账号、出口、身份：出问题时能归因到具体 IP/身份。
+		rec := recOf(r)
+		if cred.Account != nil {
+			rec.Account = cred.Account.Name
+		}
+		rec.Egress = cred.EgressID
+		rec.Identity = identityDigest(identityOf(cred))
 		return cred, nil
 	}
 	if t := os.Getenv("FISH_WEB_TOKEN"); t != "" {
@@ -430,7 +436,16 @@ func webHeaders(cred *WebCred) map[string]string {
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
 	total, usable := store.Stats()
+	list := egresses.List()
+	egressHealthy := 0
+	for _, e := range list {
+		if e.Enabled && e.Healthy {
+			egressHealthy++
+		}
+	}
 	writeJSON(w, 200, map[string]any{
+		"egresses_total":       len(list),
+		"egresses_healthy":     egressHealthy,
 		"status":               "ok",
 		"version":              version,
 		"api_key_configured":   os.Getenv("FISH_API_KEY") != "",
@@ -1073,6 +1088,7 @@ func handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 		Provider   *string `json:"provider"`
 		Plan       *string `json:"plan"`
 		ForceImage *bool   `json:"force_image"`
+		Quarantine *bool   `json:"quarantine"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
@@ -1105,6 +1121,17 @@ func handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 		if !store.SetForceImage(name, *in.ForceImage) {
 			fail(w, 404, "账号不存在: "+name)
 			return
+		}
+	}
+	if in.Quarantine != nil {
+		if !store.SetQuarantine(name, *in.Quarantine) {
+			fail(w, 404, "账号不存在: "+name)
+			return
+		}
+		if *in.Quarantine {
+			logf("账号 %s 已被人工隔离(不进轮询，token/profile 保留)", name)
+		} else {
+			logf("账号 %s 已放回轮询", name)
 		}
 	}
 	store.Save()

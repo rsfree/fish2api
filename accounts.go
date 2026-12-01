@@ -119,7 +119,10 @@ type Account struct {
 	ImageBlockedUntil time.Time `json:"image_blocked_until,omitempty"`
 	// ForceImage 强制参与生图轮询:忽略本地额度与风控挡板。用于"这个号只管生图,
 	// 上游拒也让它每次试"的场景(面板「生图:强制」)。
-	ForceImage    bool      `json:"force_image,omitempty"`
+	ForceImage bool `json:"force_image,omitempty"`
+	// Quarantine 人工隔离:不进轮询，但保留 token/密码/profile，方便过一段时间再放回。
+	// P0 实测 11 个免费号是账号维度低分，换 IP 也救不回来；隔离它们，别占新出口。
+	Quarantine    bool      `json:"quarantine,omitempty"`
 	lastAttempt   time.Time // 上次自动登录失败的时间,用于退避
 	cooldownUntil time.Time // 上游 429/5xx 后的冷却截止,轮询期间跳过它
 	failStreak    int       // 连续被上游 429/5xx 的次数,决定指数退避档位;一次成功就清零
@@ -331,6 +334,17 @@ func (s *AccountStore) SetForceImage(name string, on bool) bool {
 		return false
 	}
 	a.ForceImage = on
+	return true
+}
+
+func (s *AccountStore) SetQuarantine(name string, on bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return false
+	}
+	a.Quarantine = on
 	return true
 }
 
@@ -562,7 +576,7 @@ func (s *AccountStore) entDue() []*WebCred {
 	now := float64(time.Now().Unix())
 	var out []*WebCred
 	for _, a := range s.Accounts {
-		if !s.usable(a) || (a.EntSync > 0 && now-a.EntSync < entSyncEvery.Seconds()) {
+		if a.Quarantine || !s.usable(a) || (a.EntSync > 0 && now-a.EntSync < entSyncEvery.Seconds()) {
 			continue
 		}
 		a.EntSync = now
@@ -618,6 +632,9 @@ func (s *AccountStore) creditProbes() []*WebCred {
 	defer s.mu.Unlock()
 	var out []*WebCred
 	for _, a := range s.Accounts {
+		if a.Quarantine {
+			continue
+		}
 		if a.CreditOut != nil && a.Token != "" && time.Since(a.creditProbe) >= creditProbeEvery {
 			a.creditProbe = time.Now()
 			out = append(out, &WebCred{Token: a.Token, UserID: a.UserID, TeamID: a.TeamID, WorkspaceID: a.WorkspaceID, Account: a})
@@ -636,6 +653,23 @@ func setToken(a *Account, token string) {
 func (s *AccountStore) usable(a *Account) bool {
 	return a.Token != "" && (a.Exp == 0 || a.Exp-float64(time.Now().Unix()) > 30)
 }
+
+// egressReady 绑定的出口现在能不能用。未绑定的账号返回 true（沿用默认出口）。
+// 与 forCred 的严格判定保持一致：缺失/停用/探针失败都不参与轮询。
+func (s *AccountStore) egressReady(a *Account) bool {
+	if a.EgressID == "" {
+		return true
+	}
+	e := egresses.Get(a.EgressID)
+	if e == nil || !e.Enabled {
+		return false
+	}
+	return e.LastCheck == 0 || e.Healthy
+}
+
+// errNoEgressAccount 有账号，但它们绑定的出口都不可用。与“没账号”区分开，
+// 让调用方知道是出口侧故障而不是密钥/账号问题。
+var errNoEgressAccount = errors.New("可用账号绑定的出口都不可用，检查出口探针或先解绑")
 
 // Pick 选择账号:指定名字 > 可用账号轮询;spend=true(合成这种花套餐额度的请求)时轮询跳过额度用完的。
 // 返回的是快照,可在锁外使用。
@@ -700,10 +734,20 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred,
 	}
 
 	var pool, cooling []*Account
-	var quotaOut int
+	var quotaOut, egressOut, quarantined int
 	now := time.Now()
 	for _, x := range s.Accounts {
 		if !s.usable(x) || (spend && x.CreditOut != nil) {
+			continue
+		}
+		if x.Quarantine {
+			quarantined++
+			continue
+		}
+		if !s.egressReady(x) {
+			// 绑定的出口缺失/停用/探针失败：这个号现在打不通，先跳过，
+			// 别让它把整次请求变成 503（其他出口的号还在）。
+			egressOut++
 			continue
 		}
 		if image && !x.ForceImage && (x.imageLeft() == 0 || now.Before(x.ImageBlockedUntil)) {
@@ -728,8 +772,14 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool) (*WebCred,
 			}
 			return nil, &coolingError{retryAfter: time.Until(earliest)}
 		}
+		if egressOut > 0 {
+			return nil, errNoEgressAccount
+		}
 		if quotaOut > 0 { // 有号可用,只是今天的生图额度都用完了
 			return nil, errNoImageQuota
+		}
+		if quarantined > 0 {
+			return nil, errors.New("所有可用账号都被人工隔离了；在面板「放回」或加新号")
 		}
 		return nil, errors.New("没有可用账号:用 X-Account 指定账号、X-Fish-Web-Token 直接给 token,或先添加账号并登录")
 	}
@@ -814,7 +864,8 @@ func (s *AccountStore) view(a *Account) map[string]any {
 		"image_blocked_seconds": max(0, int(time.Until(a.ImageBlockedUntil).Seconds())),
 		"team_id":               a.TeamID, "workspace_id": a.WorkspaceID,
 		"expires_at": rfc3339(a.Exp), "last_login": rfc3339(a.LastLogin), "last_check": rfc3339(a.LastCheck),
-		"egress_id": a.EgressID, "identity": identityDigest(a.Identity),
+		"egress_id": a.EgressID, "identity": identityDigest(a.Identity), "egress_ok": s.egressReady(a),
+		"quarantine":   a.Quarantine,
 		"seconds_left": nil, "token_preview": "",
 	}
 	if a.Token != "" {
@@ -926,6 +977,9 @@ func (s *AccountStore) due() []string {
 	defer s.mu.Unlock()
 	var names []string
 	for _, a := range s.Accounts {
+		if a.Quarantine {
+			continue
+		}
 		if (a.Password != "" || a.Provider != "") && time.Since(a.lastAttempt) >= retryGap &&
 			(a.Token == "" || (a.Exp > 0 && a.Exp-float64(time.Now().Unix()) <= float64(refreshMargin))) {
 			names = append(names, a.Name)
@@ -971,6 +1025,9 @@ func (s *AccountStore) staleChecks() []string {
 	var names []string
 	now := time.Now().Unix()
 	for _, a := range s.Accounts {
+		if a.Quarantine {
+			continue
+		}
 		every := int64(verifyEvery())
 		// 每个号错开最多 1/6 个周期:避免每 10 分钟同一秒齐刷刷打一波 /user/self。
 		every += stableJitter(a.Name, max(every/6, 1))

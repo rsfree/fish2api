@@ -322,6 +322,8 @@ func failCredErr(w http.ResponseWriter, err error) {
 		failRetry(w, http.StatusTooManyRequests, err.Error(), busy.retryAfter)
 	case errors.As(err, &cool):
 		failRetry(w, http.StatusTooManyRequests, err.Error(), cool.retryAfter)
+	case errors.Is(err, errNoEgressAccount):
+		fail(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, errNoImageQuota):
 		fail(w, http.StatusTooManyRequests, fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit()))
 	case errors.Is(err, errEgressBlocked):

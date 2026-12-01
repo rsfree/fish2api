@@ -202,6 +202,9 @@ type reqRecord struct {
 	Bytes   int    `json:"bytes"`
 	Cache   bool   `json:"cache,omitempty"`
 	IP      string `json:"ip,omitempty"`
+	// 出口与身份的归因：出问题时能分清是某个 IP 被限、某个身份被标记，还是账号本身。
+	Egress   string `json:"egress,omitempty"`
+	Identity string `json:"identity,omitempty"`
 
 	cacheKey string // 结果缓存的键:缓存里还在就能在面板回放(只在内存里,重启后缓存本来也没了)
 }

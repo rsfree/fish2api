@@ -40,6 +40,7 @@ type Egress struct {
 	Healthy   bool    `json:"healthy"`
 	LastCheck float64 `json:"last_check,omitempty"`
 	LastError string  `json:"last_error,omitempty"`
+	LatencyMS int64   `json:"latency_ms,omitempty"`
 }
 
 // marshalJSON 故意不导出 Proxy 里的账号口令：面板/API 看到的永远是脱敏值。
@@ -342,7 +343,9 @@ func (s *EgressStore) Probe(ctx context.Context, id string) (Egress, error) {
 	if err != nil {
 		return Egress{}, err
 	}
+	t0 := time.Now()
 	resp, err := c.Do(req)
+	latency := time.Since(t0).Milliseconds()
 	var exit string
 	var lastErr string
 	if err != nil {
@@ -368,6 +371,7 @@ func (s *EgressStore) Probe(ctx context.Context, id string) (Egress, error) {
 			continue
 		}
 		cur.LastCheck = float64(time.Now().Unix())
+		cur.LatencyMS = latency
 		if lastErr == "" {
 			cur.Healthy = true
 			cur.LastError = ""

@@ -11,7 +11,16 @@ import (
 )
 
 func handleEgressList(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"egresses": egresses.List()})
+	type view struct {
+		Egress
+		UsedBy []string `json:"used_by"`
+	}
+	list := egresses.List()
+	out := make([]view, 0, len(list))
+	for _, e := range list {
+		out = append(out, view{Egress: e, UsedBy: egresses.UsedBy(e.ID)})
+	}
+	writeJSON(w, 200, map[string]any{"egresses": out})
 }
 
 func handleEgressUpsert(w http.ResponseWriter, r *http.Request) {

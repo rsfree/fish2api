@@ -266,6 +266,16 @@ tr.click{cursor:pointer}
     </div>
     <p class="hint" id="accHint" style="margin:10px 0 0"></p>
   </div>
+  <div class="card" style="margin-top:16px">
+    <h3>出口池 <span class="sp"></span><button class="sm" id="egRefresh">刷新</button><button class="primary sm" id="egAdd">+ 添加出口</button></h3>
+    <div class="tw">
+      <table id="egTable">
+        <thead><tr><th>ID</th><th>代理（本机 shim）</th><th>出口 IP</th><th>地区</th><th>状态</th><th>绑定账号</th><th>操作</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="hint" style="margin:10px 0 0">代理必须是本机回环上的无认证 shim（Chromium 不支持代理认证）。一个出口只绑一个账号；探针失败时，绑定它的账号会自动退出轮询，不会回落直连。</p>
+  </div>
 </div>
 
 <!-- ================= 设置 ================= -->
@@ -575,19 +585,20 @@ function renderAccounts(){
       '<option value="plus"'+planSel('plus')+'>套餐:Plus(不限)</option>'+
       '<option value="pro"'+planSel('pro')+'>套餐:Pro(不限)</option></select> ';
     btns+='<button class="sm" data-act="force" data-on="'+(a.force_image?'1':'0')+'" title="强制参与生图轮询:忽略本地额度与风控挡板,每次生图都会试它">'+(a.force_image?'生图:强制':'生图:自动')+'</button> ';
-    btns+='<button class="sm" data-act="bind" title="给这个账号绑定一个固定出口 IP 和独立身份；留空解绑，输入 auto 自动分配空闲出口">出口/身份</button> <button class="sm" data-act="token">更新 token</button> <button class="sm" data-act="thaw" title="清冷却、当天生图计数、风控日限额与额度用完标记,立刻放回轮询">解冻</button> <button class="sm danger" data-act="del">删除</button>';
+    btns+='<button class="sm" data-act="bind" title="给这个账号绑定一个固定出口 IP 和独立身份；留空解绑，输入 auto 自动分配空闲出口">出口/身份</button> <button class="sm" data-act="quarantine" data-on="'+(a.quarantine?'1':'0')+'" title="人工隔离：不进轮询，但保留 token/密码/profile，之后可以放回">'+(a.quarantine?'放回':'隔离')+'</button> <button class="sm" data-act="token">更新 token</button> <button class="sm" data-act="thaw" title="清冷却、当天生图计数、风控日限额与额度用完标记,立刻放回轮询">解冻</button> <button class="sm danger" data-act="del">删除</button>';
     var forceTag=a.force_image?' <span class="tag t-warn" title="强制参与生图,忽略本地额度与风控挡板">强制生图</span>':'';
     var plan=a.plan?' <span class="tag t-dim">'+esc(a.plan)+'</span>':'';
     var egTag=a.egress_id
-      ?' <span class="tag t-ok" title="固定出口 '+(a.egress_id||'')+'；身份 '+(a.identity||'')+'。绑定后 HTTP、reCAPTCHA、登录、下载都走这个 IP">出口 '+esc(a.egress_id)+'</span>'
+      ?' <span class="tag '+(a.egress_ok===false?'t-err':'t-ok')+'" title="固定出口 '+(a.egress_id||'')+'；身份 '+(a.identity||'')+'。绑定后 HTTP、reCAPTCHA、登录、下载都走这个 IP'+(a.egress_ok===false?'；当前出口探针失败/停用，轮询会跳过这个号':'')+'">出口 '+esc(a.egress_id)+(a.egress_ok===false?' 异常':'')+'</span>'
       :' <span class="tag t-dim" title="未绑定出口，沿用共享出口 IP；公网部署建议一账号一出口">出口未绑定</span>';
     var imgTag=a.image_limit>0
       ?' <span class="tag '+(a.image_left===0?'t-dim':'t-ok')+'" title="上游每日生图额度;用完只在生图里跳过,合成照常">生图 '+(a.image_left||0)+'/'+a.image_limit+'</span>'
       :' <span class="tag t-ok" title="上游 dailyImage.limit=null,会员不限每日张数">生图不限</span>';
     var cool=a.cooldown_seconds>0?' <span class="tag t-warn" title="上游限流冷却中,到期自动恢复;也可以点「解冻」立刻解除">冷却 '+fmtDur(a.cooldown_seconds)+'</span>':'';
+    var qTag=a.quarantine?' <span class="tag t-err" title="人工隔离:不进轮询；token/密码/profile 都保留，点「放回」恢复">已隔离</span>':'';
     var risk=a.image_blocked_seconds>0?' <span class="tag t-err" title="上游 RISK_DAILY_LIMIT 风控日限额,UTC 次日 0 点(北京 08:00)自动解除;「解冻」可强制重试">风控限额 '+fmtDur(a.image_blocked_seconds)+'</span>':'';
     return '<tr data-name="'+esc(a.name)+'"><td><b>'+esc(a.name)+'</b></td><td>'+esc(a.email)+'</td>'+
-      '<td>'+statusTag(a)+plan+egTag+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+imgTag+cool+risk+forceTag+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
+      '<td>'+statusTag(a)+plan+qTag+egTag+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+imgTag+cool+risk+forceTag+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
       '<td>'+balanceCell(a)+'</td><td style="white-space:nowrap">'+btns+'</td></tr>';
   }).join('');
 }
@@ -613,8 +624,14 @@ function fmtCredit(p){
 $('accTable').onclick=function(e){
   var b=e.target.closest('button[data-act]'); if(!b) return;
   var name=b.closest('tr').dataset.name, act=b.dataset.act;
-  if(act==='del') delAccount(name); else if(act==='token') openToken(name); else if(act==='remote') openRemote(name); else if(act==='thaw') thawAccount(name); else if(act==='force') toggleForce(name, b.dataset.on!=='1'); else if(act==='bind') bindEgress(name); else loginAccount(name,act==='interactive');
+  if(act==='del') delAccount(name); else if(act==='token') openToken(name); else if(act==='remote') openRemote(name); else if(act==='thaw') thawAccount(name); else if(act==='force') toggleForce(name, b.dataset.on!=='1'); else if(act==='bind') bindEgress(name); else if(act==='quarantine') toggleQuarantine(name, b.dataset.on!=='1'); else loginAccount(name,act==='interactive');
 };
+function toggleQuarantine(name,on){
+  apiJSON('/api/accounts/'+encodeURIComponent(name),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({quarantine:on})})
+    .then(function(){toast(on?'✓ '+name+' 已隔离(不进轮询，token/profile 保留)':'✓ '+name+' 已放回轮询')})
+    .catch(function(e){toast('✗ '+e.message)})
+    .then(loadAll);
+}
 function bindEgress(name){
   var v=prompt('出口 ID（留空解绑；输入 auto 自动分配空闲出口）');
   if(v===null) return;
@@ -1026,7 +1043,7 @@ function reqTable(items,compact){
     reqs[r.id]=r;
     return '<tr class="click" data-req="'+r.id+'"><td class="num">'+fmtTime(r.t)+'</td>'+
       '<td style="white-space:nowrap">'+esc(r.key||'未带 key')+' <span class="tag t-dim">'+esc(EP[r.ep]||r.ep)+'</span></td>'+
-      '<td style="white-space:nowrap">'+esc(r.account||'—')+'</td>'+
+      '<td style="white-space:nowrap">'+esc(r.account||'—')+(r.egress?' <span class="tag t-dim" title="出口 '+esc(r.egress)+(r.identity?'；身份 '+esc(r.identity):'')+'">'+esc(r.egress)+'</span>':'')+'</td>'+
       '<td><div class="ell">'+esc(r.model||'')+(r.ep==='media'?'':' · '+esc(voiceName(r.voice)))+'</div></td>'+
       '<td class="fill"><div class="ell">'+(r.text?esc(r.text):'<span class="hint">'+r.chars+' 字</span>')+'</div></td>'+
       '<td style="white-space:nowrap">'+(r.status<400?'<span class="tag t-ok">成功</span>':'<span class="tag t-err" title="'+esc(r.err)+'">失败 '+r.status+'</span>')+(r.cache?' <span class="tag t-dim">缓存</span>':'')+'</td>'+
@@ -1052,7 +1069,9 @@ function openReq(id){
   var r=reqs[id]; if(!r) return;
   var vn=voiceName(r.voice), rows=[
     ['时间',new Date(r.t).toLocaleString()],['调用方',(r.key||'未带 key')+' · '+(EP[r.ep]||r.ep)+(r.ip?' · '+r.ip:'')],
-    ['账号',r.account||'—(命中缓存或官方 API,没用账号)'],['模型',r.model||'—'],
+    ['账号',r.account||'—(命中缓存或官方 API,没用账号)'],
+    ['出口 / 身份',(r.egress||'—')+(r.identity?' · '+r.identity:'')],
+    ['模型',r.model||'—'],
     ['声音',vn+(r.voice&&vn!==r.voice?'('+r.voice+')':'')],
     ['结果',(r.status<400?'成功':'失败')+' · HTTP '+r.status+(r.cache?' · 命中缓存,没扣额度':'')],
     ['耗时',fmtMs(r.ms)+(r.bytes&&r.ep!=='media'?' · '+fmtSize(r.bytes)+(r.format?' '+r.format:''):'')]];
@@ -1418,7 +1437,44 @@ function renderMedia(d){
 }
 
 // ---------- 启动 ----------
-function loadAll(){return loadHealth().then(loadAccounts).catch(function(){})}
+var egs=[];
+function loadEgress(){return apiJSON('/api/egress').then(function(d){egs=d.egresses||[];renderEgress()}).catch(function(){})}
+function renderEgress(){
+  var tb=$('egTable')&&$('egTable').tBodies[0]; if(!tb) return;
+  if(!egs.length){tb.innerHTML='<tr><td class="empty" colspan="7">还没有出口。先在本机起 gost shim，再点「+ 添加出口」</td></tr>';return}
+  tb.innerHTML=egs.map(function(e){
+    var st=e.enabled?(e.healthy?'<span class="tag t-ok">正常</span>':'<span class="tag t-err" title="'+esc(e.last_error||'')+'">异常</span>'):'<span class="tag t-dim">已停用</span>';
+    var lat=e.latency_ms?'<div class="hint">'+e.latency_ms+' ms</div>':'';
+    var used=(e.used_by&&e.used_by.length)?esc(e.used_by.join(', ')):'<span class="hint">空闲</span>';
+    return '<tr data-eg="'+esc(e.id)+'"><td><b>'+esc(e.id)+'</b></td><td class="num">'+esc(e.proxy||'')+'</td><td>'+esc(e.exit_ip||'—')+'</td><td>'+esc((e.region||'')+(e.timezone?' · '+e.timezone:''))+'</td><td>'+st+lat+'</td><td>'+used+'</td><td style="white-space:nowrap">'+
+      '<button class="sm" data-egact="probe">探针</button> <button class="sm" data-egact="toggle" data-on="'+(e.enabled?'1':'0')+'">'+(e.enabled?'停用':'启用')+'</button> <button class="sm danger" data-egact="del">删除</button></td></tr>';
+  }).join('');
+}
+if($('egRefresh'))$('egRefresh').onclick=function(){loadEgress();toast('已刷新出口')};
+if($('egAdd'))$('egAdd').onclick=function(){
+  var id=prompt('出口 ID（例 us-ca-01）'); if(!id) return;
+  var proxy=prompt('本机 shim（例 http://127.0.0.1:28080）'); if(!proxy) return;
+  var exit=prompt('期望出口 IP（可留空，首次探针自动填）')||'';
+  var region=prompt('地区（例 us-ca）','us-ca')||'';
+  apiJSON('/api/egress',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id.trim(),proxy:proxy.trim(),exit_ip:exit.trim(),region:region.trim()})})
+    .then(function(){toast('✓ 出口 '+id+' 已添加');loadEgress()}).catch(function(e){toast('✗ '+e.message)});
+};
+if($('egTable'))$('egTable').onclick=function(e){
+  var b=e.target.closest('button[data-egact]'); if(!b) return;
+  var id=b.closest('tr').dataset.eg, act=b.dataset.egact;
+  if(act==='probe'){
+    apiJSON('/api/egress/'+encodeURIComponent(id)+'/probe',{method:'POST'})
+      .then(function(d){toast(d.ok?'✓ '+id+' 出口正常：'+(d.egress.exit_ip||'')+' '+(d.egress.latency_ms||0)+'ms':'✗ '+id+'：'+(d.error||'探针失败'));loadEgress()})
+      .catch(function(e){toast('✗ '+e.message)});
+  } else if(act==='toggle'){
+    apiJSON('/api/egress/'+encodeURIComponent(id),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:b.dataset.on!=='1'})})
+      .then(function(){toast('✓ 已'+(b.dataset.on!=='1'?'启用':'停用')+' '+id);return loadAll()}).catch(function(e){toast('✗ '+e.message)});
+  } else if(act==='del'){
+    if(!confirm('删除出口 '+id+'？还绑着账号会被拒绝。')) return;
+    apiJSON('/api/egress/'+encodeURIComponent(id),{method:'DELETE'}).then(function(){toast('✓ 已删除 '+id);loadEgress()}).catch(function(e){toast('✗ '+e.message)});
+  }
+};
+function loadAll(){return loadHealth().then(loadAccounts).then(loadEgress).catch(function(){})}
 function boot(){return loadAll().then(function(){booted=true;refreshView()}).then(voiceSearch).then(takeHashToken)}
 // 书签打开的地址形如 /#account=xx&token=yy:存进对应账号,然后把地址栏里的 token 抹掉
 function takeHashToken(){
