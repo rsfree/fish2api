@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -114,6 +116,53 @@ func handleAccountBind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, view)
+}
+
+// autoBindOrQuarantine 导入账号后的默认动作：有出口池就绑一个空闲出口并生成身份；
+// 池子里没有空闲出口时，账号照样保存，但自动隔离 —— 不隔离的话它会退回共享出口，
+// 等于把新号直接塞进这次改造要切断的那条链路。
+// 完全没配出口池（旧部署）时不自动隔离，保持原来的行为。
+func autoBindOrQuarantine(name string) (egressID, warning string) {
+	if os.Getenv("EGRESS_AUTO_BIND") == "0" {
+		return "", ""
+	}
+	if len(egresses.List()) == 0 {
+		return "", ""
+	}
+	if a := store.Get(name); a == nil || a.EgressID != "" {
+		if a != nil {
+			return a.EgressID, ""
+		}
+		return "", ""
+	}
+	id, err := autoBind(name)
+	if err == nil {
+		return id, ""
+	}
+	store.SetQuarantine(name, true)
+	store.Save()
+	return "", "没有可用出口（" + err.Error() + "）；账号已保存并自动隔离，加/解绑出口后再放回"
+}
+
+// autoBind 选一个空闲出口绑上。并发导入时两个请求可能挑到同一个，
+// Bind 的唯一性检查会拒绝一个，这里换一个重试。
+func autoBind(name string) (string, error) {
+	var lastErr error
+	for i := 0; i < 3; i++ {
+		id, err := pickFreeEgress(name + "#" + strconv.Itoa(i))
+		if err != nil {
+			return "", err
+		}
+		if _, err := store.Bind(name, id); err != nil {
+			lastErr = err
+			continue
+		}
+		return id, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("没有空闲出口")
+	}
+	return "", lastErr
 }
 
 func pickFreeEgress(name string) (string, error) {

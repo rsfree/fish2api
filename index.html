@@ -257,7 +257,7 @@ tr.click{cursor:pointer}
 <!-- ================= 账号 ================= -->
 <div class="view" id="v-accounts">
   <div class="card">
-    <h3>账号 <span class="sp"></span><button class="sm" id="refreshBal">刷新余额</button><button class="primary sm" id="addOpen">+ 添加账号</button></h3>
+    <h3>账号 <span class="sp"></span><button class="sm" id="refreshBal">刷新余额</button><button class="sm" id="batchOpen">批量导入</button><button class="primary sm" id="addOpen">+ 添加账号</button></h3>
     <div class="tw">
       <table id="accTable">
         <thead><tr><th>名称</th><th>邮箱</th><th>状态</th><th>token</th><th>套餐余额</th><th>操作</th></tr></thead>
@@ -404,7 +404,7 @@ tr.click{cursor:pointer}
 
 <dialog id="dlgAdd">
   <h3>添加账号</h3>
-  <p class="hint" style="margin:0 0 4px">邮箱和 token 至少填一个。密码只存在本机 accounts.json,用于自动登录续期。</p>
+  <p class="hint" style="margin:0 0 4px">邮箱和 token 至少填一个。密码只存在本机 accounts.json,用于自动登录续期。<br>保存后会自动分配一个空闲出口 IP（一账号一 IP）并生成独立身份；没有空闲出口时会自动隔离。</p>
   <label>名称(可选,默认取邮箱前缀)</label><input id="fName">
   <label>邮箱</label><input id="fEmail" placeholder="you@example.com">
   <div class="only-login"><label>密码(留空 = 不用密码自动填表)</label><input id="fPass" type="password"></div>
@@ -414,6 +414,15 @@ tr.click{cursor:pointer}
   <label class="only-browser" style="display:flex;gap:8px;align-items:center;margin-top:14px"><input type="checkbox" id="fInteractive"> 保存后立即弹出浏览器人工登录(密码 / Google / GitHub / Apple 都行)</label>
   <div class="dlg-btns"><button id="addCancel">取消</button><button class="primary" id="addBtn">保存</button></div>
   <div class="hint" id="addState" style="margin-top:10px"></div>
+</dialog>
+
+<dialog id="dlgBatch">
+  <h3>批量导入账号</h3>
+  <p class="hint" style="margin:0 0 4px">每行一个：<code>邮箱----密码</code>（也支持逗号分隔），或直接粘 <code>token</code>。<br>导入时逐个分配空闲出口 IP；池子用完的账号会自动隔离，不会退回共享 IP。</p>
+  <label>账号列表</label>
+  <textarea id="bLines" rows="10" placeholder="a@example.com----password&#10;b@example.com----password&#10;eyJhbGciOi…（token）"></textarea>
+  <div class="dlg-btns"><button id="bCancel">取消</button><button class="primary" id="bBtn">开始导入</button></div>
+  <div class="hint" id="bState" style="margin-top:10px"></div>
 </dialog>
 
 <dialog id="dlgToken">
@@ -752,7 +761,32 @@ function refreshAccountSelect(){
   if(cur&&ok.some(function(a){return a.name===cur})) sel.value=cur;
 }
 
-// ---------- 添加账号 / 更新 token ----------
+// ---------- 添加账号 / 批量导入 / 更新 token ----------
+$('batchOpen').onclick=function(){$('bState').textContent='';$('bLines').value='';dlgBatch.showModal()};
+$('bCancel').onclick=function(){dlgBatch.close()};
+$('bBtn').onclick=function(){
+  var lines=$('bLines').value.split('\n').map(function(x){return x.trim()}).filter(Boolean);
+  if(!lines.length){$('bState').textContent='先粘账号或 token';return}
+  var accounts=lines.map(function(l){
+    var i=l.indexOf('----');
+    if(i>0) return {email:l.slice(0,i).trim(),password:l.slice(i+4)};
+    i=l.indexOf(',');
+    if(i>0&&l.slice(0,i).indexOf('@')>0) return {email:l.slice(0,i).trim(),password:l.slice(i+1)};
+    if(l.indexOf('@')>0) return {email:l};
+    return {token:l};
+  });
+  var btn=$('bBtn');btn.disabled=true;$('bState').innerHTML='<span class="spin"></span>导入中…（token 账号会逐个向上游验证）';
+  apiJSON('/api/accounts/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({accounts:accounts})}).then(function(d){
+    var ok=(d.results||[]).filter(function(x){return !x.error}).length;
+    var warn=(d.results||[]).some(function(x){return x.warning});
+    var msg='✓ 已导入 '+ok+'/'+d.total+' 个，自动绑定出口 '+d.bound+' 个'+((d.failed)?'，失败 '+d.failed+' 个':'');
+    if(warn) msg+='；部分账号没有空闲出口，已自动隔离';
+    $('bState').textContent=msg;
+    loadAll();
+    var errs=(d.results||[]).filter(function(x){return x.error});
+    if(errs.length) $('bState').textContent+='。首个错误：'+errs[0].name+' '+errs[0].error;
+  }).catch(function(e){$('bState').textContent='✗ '+e.message}).then(function(){btn.disabled=false});
+};
 $('addOpen').onclick=function(){$('addState').textContent='';dlgAdd.showModal()};
 $('addCancel').onclick=function(){dlgAdd.close()};
 $('addBtn').onclick=function(){

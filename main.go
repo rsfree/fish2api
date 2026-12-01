@@ -1056,6 +1056,9 @@ func handleAccountAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	store.Save()
+	// 先绑出口再登录：登录浏览器必须从该账号自己的 IP 出去，否则冷 profile + 新 IP 的
+	// reCAPTCHA 评分会先被打低，后面的绑定就白做了。
+	_, bindWarn := autoBindOrQuarantine(acc.Name)
 	// 登录策略:给了 token 直接可用(并推送);要求交互或续期方式是 OAuth(第一次必须人工登一次)→ 弹窗;
 	// 有密码 → 自动填表试一次;否则等用户手动登录
 	switch {
@@ -1068,7 +1071,91 @@ func handleAccountAdd(w http.ResponseWriter, r *http.Request) {
 	case in.Password != "":
 		_, err = store.Login(acc.Name, false)
 	}
-	respondAccount(w, acc.Name, err)
+	respondAccount(w, acc.Name, err, bindWarn)
+}
+
+// handleAccountImport 批量导入：落库 → 自动绑出口 → 验证 token。
+// 密码账号不在请求里同步登录（14 个号串行等 20 秒不现实），交给 RefreshLoop 后台续；
+// 没有空闲出口的账号直接隔离，不在共享 IP 上做任何验证。
+func handleAccountImport(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Accounts []struct {
+			Name     string `json:"name"`
+			Email    string `json:"email"`
+			Password string `json:"password"`
+			Token    string `json:"token"`
+			Provider string `json:"provider"`
+		} `json:"accounts"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if len(in.Accounts) == 0 {
+		fail(w, 400, "accounts 不能为空")
+		return
+	}
+	if len(in.Accounts) > 200 {
+		fail(w, 400, "一次最多导入 200 个账号")
+		return
+	}
+	ts := time.Now().Unix()
+	results := make([]map[string]any, 0, len(in.Accounts))
+	bound, failed := 0, 0
+	for i, it := range in.Accounts {
+		item := map[string]any{"index": i + 1}
+		name := strings.TrimSpace(it.Name)
+		email := strings.TrimSpace(it.Email)
+		token := strings.TrimSpace(it.Token)
+		if name == "" && email != "" {
+			name = strings.SplitN(email, "@", 2)[0]
+		}
+		if name == "" {
+			name = fmt.Sprintf("import-%d-%02d", ts, i+1)
+		}
+		if email == "" && token == "" {
+			item["name"], item["error"] = name, "email 或 token 至少提供一个"
+			failed++
+			results = append(results, item)
+			continue
+		}
+		acc, err := store.Add(Account{Name: name, Email: email, Password: it.Password, Token: token, Provider: it.Provider})
+		if err != nil {
+			item["name"], item["error"] = name, err.Error()
+			failed++
+			results = append(results, item)
+			continue
+		}
+		eid, warn := autoBindOrQuarantine(acc.Name)
+		item["name"], item["egress_id"] = acc.Name, eid
+		if a := store.Get(acc.Name); a != nil {
+			item["identity"] = identityDigest(a.Identity)
+		}
+		if warn != "" {
+			item["warning"] = warn
+		}
+		if eid != "" {
+			bound++
+		}
+		switch {
+		case token != "" && warn != "":
+			item["status"] = "quarantined" // 没有出口就不在共享 IP 上验证
+		case token != "":
+			if _, verr := store.Verify(acc.Name); verr != nil {
+				item["error"] = "token 验证失败: " + verr.Error()
+				failed++
+			} else {
+				item["status"] = "ok"
+			}
+		default:
+			item["status"] = "pending_login" // RefreshLoop 会用密码自动登
+		}
+		results = append(results, item)
+	}
+	store.Save()
+	writeJSON(w, 200, map[string]any{
+		"results": results, "total": len(in.Accounts), "bound": bound, "failed": failed,
+	})
 }
 
 // verifyAndPush 粘贴/推送来的 token 先问上游认不认:不认就当场报 400,认就推送到服务器。
@@ -1152,8 +1239,14 @@ func handleAccountToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	store.Save()
+	// token 导入同样先绑出口：接下来的 /user/self 校验也要从该账号的 IP 出去。
+	_, bindWarn := autoBindOrQuarantine(acc.Name)
 	if verifyAndPush(w, acc.Name) {
-		writeJSON(w, 200, store.View(acc.Name))
+		view := store.View(acc.Name)
+		if bindWarn != "" {
+			view["warning"] = bindWarn
+		}
+		writeJSON(w, 200, view)
 	}
 }
 
@@ -1170,11 +1263,20 @@ func handleAccountLogin(w http.ResponseWriter, r *http.Request) {
 	respondAccount(w, name, err)
 }
 
-// respondAccount 返回账号视图;登录失败时附带 warning(账号本身已保存,HTTP 仍为 200)。
-func respondAccount(w http.ResponseWriter, name string, err error) {
+// respondAccount 返回账号视图;登录失败/绑定失败时附带 warning(账号本身已保存,HTTP 仍为 200)。
+func respondAccount(w http.ResponseWriter, name string, err error, extraWarnings ...string) {
 	view := store.View(name)
+	var warnings []string
 	if err != nil {
-		view["warning"] = "登录失败: " + err.Error()
+		warnings = append(warnings, "登录失败: "+err.Error())
+	}
+	for _, s := range extraWarnings {
+		if s != "" {
+			warnings = append(warnings, s)
+		}
+	}
+	if len(warnings) > 0 {
+		view["warning"] = strings.Join(warnings, "; ")
 	}
 	writeJSON(w, 200, view)
 }
@@ -1211,6 +1313,7 @@ func main() {
 	mux.HandleFunc("GET /api/web/task/{task_id}", handleWebTask)
 	mux.HandleFunc("GET /api/accounts", handleAccountList)
 	mux.HandleFunc("POST /api/accounts", handleAccountAdd)
+	mux.HandleFunc("POST /api/accounts/import", handleAccountImport) // 批量导入：自动绑出口，没空闲出口自动隔离
 	mux.HandleFunc("POST /api/accounts/{name}/login", handleAccountLogin)
 	mux.HandleFunc("POST /api/accounts/{name}/bind", handleAccountBind) // 绑定/解绑出口 + 生成身份
 	mux.HandleFunc("GET /api/egress", handleEgressList)

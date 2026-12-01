@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -211,6 +213,128 @@ func TestPickSkipsQuarantined(t *testing.T) {
 	_, err := ast.Pick("", false)
 	if err == nil || !strings.Contains(err.Error(), "隔离") {
 		t.Fatalf("全部隔离时应返回明确提示，得到 %v", err)
+	}
+}
+
+func TestAutoBindAssignsDistinctEgressAndIdentity(t *testing.T) {
+	t.Setenv("EGRESS_AUTO_BIND", "1")
+	s := testEgressStore(t)
+	for i := 1; i <= 2; i++ {
+		if _, err := s.Upsert(Egress{ID: fmt.Sprintf("e%d", i), Proxy: fmt.Sprintf("http://127.0.0.1:2808%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := store
+	ast := &AccountStore{path: filepath.Join(t.TempDir(), "accounts.json"), sticky: map[string]stickyPick{}}
+	store = ast
+	t.Cleanup(func() { store = old })
+
+	a1, _ := ast.Add(Account{Name: "a1", Email: "a1@x", Token: "t1"})
+	a2, _ := ast.Add(Account{Name: "a2", Email: "a2@x", Token: "t2"})
+	id1, w1 := autoBindOrQuarantine(a1.Name)
+	id2, w2 := autoBindOrQuarantine(a2.Name)
+	if id1 == "" || id2 == "" || id1 == id2 {
+		t.Fatalf("两个号应绑到不同出口: %q %q", id1, id2)
+	}
+	if w1 != "" || w2 != "" {
+		t.Fatalf("有足够出口时不应告警: %q %q", w1, w2)
+	}
+	if ast.Get(a1.Name).Identity == nil || ast.Get(a2.Name).Identity == nil {
+		t.Fatal("绑定出口时应生成身份")
+	}
+	if ast.Get(a1.Name).Identity.ID == ast.Get(a2.Name).Identity.ID {
+		t.Fatal("不同账号不应共用同一个身份")
+	}
+}
+
+func TestAutoBindQuarantinesWhenPoolExhausted(t *testing.T) {
+	t.Setenv("EGRESS_AUTO_BIND", "1")
+	s := testEgressStore(t)
+	if _, err := s.Upsert(Egress{ID: "only", Proxy: "http://127.0.0.1:28080"}); err != nil {
+		t.Fatal(err)
+	}
+	old := store
+	ast := &AccountStore{path: filepath.Join(t.TempDir(), "accounts.json"), sticky: map[string]stickyPick{}}
+	store = ast
+	t.Cleanup(func() { store = old })
+
+	a1, _ := ast.Add(Account{Name: "x1", Email: "x1@x", Token: "t1"})
+	a2, _ := ast.Add(Account{Name: "x2", Email: "x2@x", Token: "t2"})
+	if id, warn := autoBindOrQuarantine(a1.Name); id == "" || warn != "" {
+		t.Fatalf("第一个号应绑上唯一出口: %q %q", id, warn)
+	}
+	id, warn := autoBindOrQuarantine(a2.Name)
+	if id != "" || warn == "" {
+		t.Fatalf("池子用完应告警并不绑定: %q %q", id, warn)
+	}
+	if !ast.Get(a2.Name).Quarantine {
+		t.Fatal("没有空闲出口的账号应自动隔离，避免用共享 IP")
+	}
+}
+
+func TestAutoBindNoPoolKeepsLegacy(t *testing.T) {
+	t.Setenv("EGRESS_AUTO_BIND", "1")
+	testEgressStore(t) // 空池 = 旧部署，不做自动绑定也不隔离
+	old := store
+	ast := &AccountStore{path: filepath.Join(t.TempDir(), "accounts.json"), sticky: map[string]stickyPick{}}
+	store = ast
+	t.Cleanup(func() { store = old })
+
+	a, _ := ast.Add(Account{Name: "legacy", Email: "l@x", Token: "t"})
+	if id, warn := autoBindOrQuarantine(a.Name); id != "" || warn != "" {
+		t.Fatalf("没有出口池时应保持旧行为: %q %q", id, warn)
+	}
+	if ast.Get(a.Name).Quarantine {
+		t.Fatal("没有出口池时不应自动隔离")
+	}
+}
+
+func TestAccountImportAutoBinds(t *testing.T) {
+	t.Setenv("EGRESS_AUTO_BIND", "1")
+	s := testEgressStore(t)
+	for i := 1; i <= 3; i++ {
+		if _, err := s.Upsert(Egress{ID: fmt.Sprintf("e%d", i), Proxy: fmt.Sprintf("http://127.0.0.1:2808%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := store
+	ast := &AccountStore{path: filepath.Join(t.TempDir(), "accounts.json"), sticky: map[string]stickyPick{}}
+	store = ast
+	t.Cleanup(func() { store = old })
+
+	body := `{"accounts":[
+		{"email":"batch1@example.com","password":"p1"},
+		{"email":"batch2@example.com","password":"p2"},
+		{"email":"batch3@example.com","password":"p3"}
+	]}`
+	req := httptest.NewRequest("POST", "/api/accounts/import", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handleAccountImport(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Results []map[string]any `json:"results"`
+		Total   int              `json:"total"`
+		Bound   int              `json:"bound"`
+		Failed  int              `json:"failed"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Total != 3 {
+		t.Fatalf("total=%d", out.Total)
+	}
+	if out.Bound != 3 || out.Failed != 0 || len(out.Results) != 3 {
+		t.Fatalf("三个账号都应导入并绑出口: bound=%d failed=%d results=%v", out.Bound, out.Failed, out.Results)
+	}
+	for _, r := range out.Results {
+		if r["egress_id"] == "" || r["egress_id"] == nil {
+			t.Fatalf("导入结果缺出口: %v", r)
+		}
+		if r["status"] != "pending_login" {
+			t.Fatalf("密码账号应等待后台登录: %v", r)
+		}
 	}
 }
 
