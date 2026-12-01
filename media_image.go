@@ -350,7 +350,7 @@ func refAssets(refs []refImage) []map[string]string {
 //     enqueue_failed —— 同样必须带；
 //   - seedream 族（4-5 / 5-0）：唯一不能带的族，带上会被上游入队校验拒绝
 //     （0.0.14 全局补齐导致线上图生图 0/9 成功），只认顶层 refImages；
-//   - minimax 族：与 gpt-image 一样按「带」处理（0.0.15 的行为基线）。
+//   - minimax 族：0.0.17（带该键）实测 2/2 通过，同样必须带。
 //
 // 所以判据是「除 seedream 外一律补」：唯一被实测证明会因此失败的族才排除，
 // 其余保持 0.0.15 已验证的行为。表里没有的模型返回 false —— 没有档位表的模型

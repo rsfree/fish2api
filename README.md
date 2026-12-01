@@ -417,12 +417,13 @@ POST /v1/images/generations
 `refImages:[{id,role:"ref",objectKey}]` 随计价和下单一起发；`objectKey` 与账号绑定，
 **换号会自动重传**。载体字节按 mime 嗅探校验，非图片直接 400。
 
-> 上游各模型族的 edit 入参不同，网关**按参数族**决定是否补 `params.reference_assets`：
-> Gemini 系（`nano-banana*` / `gemini-3-pro-image`）缺它会 `enqueue_failed`
-> `Invalid input.reference_assets: required.`，必须补（`[{objectKey,type:"image"}]`，
-> 同时把 prompt 同步进 params）；`seedream` 系只认顶层 `refImages`，多给这个键会被
-> 上游入队校验拒绝（v0.0.14 的全局补齐导致 seedream 图生图 0/9 成功，v0.0.16 起按族判定）；
-> `gpt-image` / `minimax` 族不读该键，一并保持纯 `refImages` 形状。
+> 上游各模型族的 edit 入参不同，网关**按参数族**决定是否补 `params.reference_assets`
+> （`[{objectKey,type:"image"}]`，同时把 prompt 同步进 params）：`seedream` 系是唯一
+> **不能带**的族，只认顶层 `refImages`，多给这个键会被上游入队校验拒绝；其余族
+> （`nano-banana*` / `gemini-*` / `gpt-image*` / `minimax-*`）缺了它会 `enqueue_failed`
+> （Gemini 的报错是 `Invalid input.reference_assets: required.`），必须补。
+> v0.0.14 曾全局补齐、v0.0.16 曾只给 Gemini，两次都把别的族打成图生图全挂；
+> v0.0.17 起按「除 seedream 外一律补」判定，13 个有档位表的图像模型线上全部通过。
 > 请求体超过 `MAX_REQUEST_BODY_MB`（默认 64）回 **413**，不会误报成 JSON 解析失败。
 >
 > **偶发故障容错**：申请上传地址与 PUT 都是幂等重发，遇到网络错误或 5xx 会**重试一次**
