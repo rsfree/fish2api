@@ -1148,7 +1148,11 @@ func handleAccountImport(w http.ResponseWriter, r *http.Request) {
 				item["status"] = "ok"
 			}
 		default:
-			item["status"] = "pending_login" // RefreshLoop 会用密码自动登
+			if warn != "" {
+				item["status"] = "quarantined" // 没出口就不排队登录，等绑定后再放回
+			} else {
+				item["status"] = "pending_login" // RefreshLoop 会用密码自动登
+			}
 		}
 		results = append(results, item)
 	}

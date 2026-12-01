@@ -336,6 +336,25 @@ func TestAccountImportAutoBinds(t *testing.T) {
 			t.Fatalf("密码账号应等待后台登录: %v", r)
 		}
 	}
+
+	// 池子已经用满：再导入一个应被隔离，而不是退回共享 IP。
+	req2 := httptest.NewRequest("POST", "/api/accounts/import",
+		strings.NewReader(`{"accounts":[{"email":"batch4@example.com","password":"p4"}]}`))
+	rec2 := httptest.NewRecorder()
+	handleAccountImport(rec2, req2)
+	var out2 struct {
+		Results []map[string]any `json:"results"`
+		Bound   int              `json:"bound"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil {
+		t.Fatal(err)
+	}
+	if out2.Bound != 0 || len(out2.Results) != 1 {
+		t.Fatalf("没有空闲出口时不应绑定: %+v", out2)
+	}
+	if out2.Results[0]["status"] != "quarantined" || out2.Results[0]["warning"] == nil {
+		t.Fatalf("没有空闲出口的账号应隔离并告警: %v", out2.Results[0])
+	}
 }
 
 func TestEgressProbeDetectsDrift(t *testing.T) {
