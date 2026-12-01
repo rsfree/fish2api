@@ -318,6 +318,25 @@ func (s *EgressStore) forCred(cred *WebCred) (*Egress, *http.Client, error) {
 
 var errEgressUnavailable = errors.New("账号绑定的出口不可用")
 
+// exitIPOf 这次请求出站用的公网 IP(出口绑定 + 最近一次探针结果)。
+// 未绑定出口返回空 = 直连:日志里要能分清"从我们自己的 IP 出去"还是"从某个代理出口出去"。
+func exitIPOf(cred *WebCred) string {
+	if cred == nil {
+		return ""
+	}
+	id := cred.EgressID
+	if id == "" && cred.Account != nil {
+		id = cred.Account.EgressID
+	}
+	if id == "" {
+		return ""
+	}
+	if e := egresses.Get(id); e != nil {
+		return e.ExitIP
+	}
+	return ""
+}
+
 // 单独抽出来给测试替换成 http 的假探针；生产恒为 ipify。
 var egressProbeURL = "https://api.ipify.org"
 

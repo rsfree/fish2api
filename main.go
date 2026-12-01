@@ -373,12 +373,13 @@ func resolveCred(r *http.Request, spend, image bool, key string) (*WebCred, erro
 	}
 	cred, err = store.PickFor(affinity, name, spend, image, key)
 	if err == nil {
-		// 请求记录里记下实际用的账号、出口、身份：出问题时能归因到具体 IP/身份。
+		// 请求记录里记下实际用的账号、出口、身份、出站 IP：出问题时能归因到具体 IP/身份。
 		rec := recOf(r)
 		if cred.Account != nil {
 			rec.Account = cred.Account.Name
 		}
 		rec.Egress = cred.EgressID
+		rec.ExitIP = exitIPOf(cred)
 		rec.Identity = identityDigest(identityOf(cred))
 		return cred, nil
 	}

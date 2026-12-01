@@ -49,7 +49,7 @@ var settingKeys = []string{
 	"CACHE_MAX_MB", "CACHE_MAX_ITEM_MB", "CACHE_TTL_SECONDS",
 	"RECAPTCHA_TTL_SECONDS", "RECAPTCHA_KEEPWARM",
 	"FISH_API_KEY", "FISH_WEB_TOKEN",
-	"REQUEST_LOG_MAX", "REQUEST_LOG_TEXT",
+	"REQUEST_LOG_MAX", "REQUEST_LOG_TEXT", "REQUEST_LOG_LINE",
 }
 
 var (
@@ -191,6 +191,7 @@ type reqRecord struct {
 	T       int64  `json:"t"`                 // 开始时间,unix 毫秒
 	Key     string `json:"key,omitempty"`     // 调用方的 key 名(没设 ACCESS_KEY 又没带 key 时为空)
 	Ep      string `json:"ep"`                // 入口:web / openai / api(官方 API key)/ media(图像视频)
+	Kind    string `json:"kind,omitempty"`    // 请求类型:文生图 / 图生图 / 文生视频 / 图生视频 / 语音合成 / 克隆合成
 	Account string `json:"account,omitempty"` // 实际用的账号(命中缓存、API key 模式时为空)
 	Model   string `json:"model,omitempty"`
 	Voice   string `json:"voice,omitempty"` // 声音 ID,或客户端给的声音名字
@@ -202,9 +203,10 @@ type reqRecord struct {
 	Ms      int64  `json:"ms"`
 	Bytes   int    `json:"bytes"`
 	Cache   bool   `json:"cache,omitempty"`
-	IP      string `json:"ip,omitempty"`
+	IP      string `json:"ip,omitempty"` // 入站:调用方地址(X-Forwarded-For 第一跳)
 	// 出口与身份的归因：出问题时能分清是某个 IP 被限、某个身份被标记，还是账号本身。
-	Egress   string `json:"egress,omitempty"`
+	Egress   string `json:"egress,omitempty"`  // 出站:出口 ID
+	ExitIP   string `json:"exit_ip,omitempty"` // 出站:该出口的公网 IP(探针结果;空 = 未绑出口/还没探过)
 	Identity string `json:"identity,omitempty"`
 
 	cacheKey string // 结果缓存的键:缓存里还在就能在面板回放(只在内存里,重启后缓存本来也没了)
@@ -220,7 +222,8 @@ func recOf(r *http.Request) *reqRecord {
 	return &reqRecord{}
 }
 
-var defaultModel = map[string]string{"web": "drama-3", "openai": "drama-3", "api": "s2.1-pro"} // 和各入口不传模型时的默认值一致
+// defaultModel 各入口不传模型时的默认值;media 的默认值来自 openAIImageRequest.nativeBody(空 model → nano-banana)。
+var defaultModel = map[string]string{"web": "drama-3", "openai": "drama-3", "api": "s2.1-pro", "media": "nano-banana"}
 
 // logged 包住合成接口,把每次调用记进请求记录:谁调的、参数、结果、耗时。
 // 请求体先整段读出来(上限 MAX_REQUEST_BODY_MB):超限直接 413,并把「读断了」和
@@ -240,8 +243,9 @@ func logged(ep string, h http.HandlerFunc) http.HandlerFunc {
 
 		var in struct {
 			Text, Input, Prompt, Voice, Backend, Model, Format string
-			VoiceID                                            any    `json:"voice_id"`
-			ResponseFormat                                     string `json:"response_format"`
+			Mode, Variant, AudioURL, ResponseFormat            string
+			VoiceID                                            any             `json:"voice_id"`
+			Image                                              json.RawMessage `json:"image"` // 有图 = 图生图/图生视频
 		}
 		if !tooLarge {
 			_ = json.Unmarshal(body, &in)
@@ -250,6 +254,7 @@ func logged(ep string, h http.HandlerFunc) http.HandlerFunc {
 		key, _ := r.Context().Value(callerCtx{}).(string)
 		rec := &reqRecord{
 			T: time.Now().UnixMilli(), Key: key, Ep: ep, IP: clientIP(r), Chars: utf8.RuneCountInString(text),
+			Kind:   requestKind(ep, in.Model, in.Mode, in.Variant, hasImageField(in.Image), in.AudioURL),
 			Model:  cmp.Or(in.Backend, in.Model, defaultModel[ep]),
 			Voice:  cmp.Or(in.Voice, voiceText(in.VoiceID)),
 			Format: cmp.Or(in.Format, in.ResponseFormat),
@@ -270,7 +275,83 @@ func logged(ep string, h http.HandlerFunc) http.HandlerFunc {
 			rec.Err = errText(rw.errBuf)
 		}
 		reqLog.add(rec)
+		logRequest(rec)
 	}
+}
+
+// requestKind 给请求打一个一眼能认的类型标签。
+//
+// 生图/生视频的差别(有没有参考图)藏在请求体的 image 里,入口 ep 只到 media 这一级,
+// 所以类型必须在中间件里按 body 判:排查"图生图集体 enqueue_failed"和
+// "文生图被限流"是两类完全不同的问题,日志里混在一起就得逐条翻 body。
+func requestKind(ep, model, mode, variant string, hasImage bool, audioURL string) string {
+	if ep != "media" {
+		if audioURL != "" {
+			return "克隆合成"
+		}
+		return "语音合成"
+	}
+	if mode == "" { // 原生入口可以不传 mode,按参数档位表补
+		if def, ok := mediaSchema[strings.TrimPrefix(model, "fish-")]; ok {
+			mode = def.Mode
+		}
+	}
+	switch {
+	case mode == "video" && hasImage:
+		return "图生视频"
+	case mode == "video":
+		return "文生视频"
+	case hasImage || variant == "edit":
+		return "图生图"
+	default:
+		return "文生图"
+	}
+}
+
+// hasImageField 请求体里到底带没带参考图:null / [] / "" / 缺字段都算没带。
+// image 可以是字符串也可以是数组(image-adapter 契约),所以两种形状都要认;
+// 空数组允许中间有空白,不能靠字符串比较。
+func hasImageField(raw json.RawMessage) bool {
+	s := bytes.TrimSpace(raw)
+	if len(s) == 0 || bytes.Equal(s, []byte("null")) {
+		return false
+	}
+	if s[0] == '[' {
+		var arr []string
+		return json.Unmarshal(s, &arr) != nil || len(arr) > 0
+	}
+	var one string
+	if json.Unmarshal(s, &one) == nil {
+		return one != ""
+	}
+	return true // 其它形状交给请求体校验去报错,这里按"带图"记,不丢信息
+}
+
+// logRequest 每次请求一行运行日志:类型 · 入口 · 结果 · 入站/出站 IP · 账号/调用方/模型。
+// 排障时凭这一行就能定位"谁从哪个 IP 进来、经由哪个出口出去、打到哪个模型"。
+// REQUEST_LOG_LINE=0 可关(高频部署不想让访问日志淹没登录/冷却这些日志时)。
+func logRequest(rec *reqRecord) {
+	if os.Getenv("REQUEST_LOG_LINE") == "0" {
+		return
+	}
+	out := "直连"
+	if rec.Egress != "" {
+		out = rec.Egress
+		if rec.ExitIP != "" {
+			out += "(" + rec.ExitIP + ")"
+		}
+	}
+	status := strconv.Itoa(rec.Status)
+	if rec.Status >= 400 {
+		status = "失败 " + status
+	}
+	line := fmt.Sprintf("[%s] %s %s %dms 入站=%s 出站=%s 账号=%s 调用方=%s 模型=%s",
+		rec.Kind, rec.Ep, status, rec.Ms, cmp.Or(rec.IP, "-"), out,
+		cmp.Or(rec.Account, "-"), cmp.Or(rec.Key, "-"), cmp.Or(rec.Model, "-"))
+	if rec.Err != "" {
+		line += " 错误=" + rec.Err
+	}
+	logf("%s", line)
 }
 
 // voiceText 声音字段转成文字:单个 ID 原样,多说话人数组转成 JSON。
@@ -482,7 +563,7 @@ func handleRequestLog(w http.ResponseWriter, r *http.Request) {
 		keys[rec.Key], accs[rec.Account] = true, true
 		if q.Has("key") && rec.Key != q.Get("key") || q.Has("account") && rec.Account != q.Get("account") ||
 			status == "ok" && rec.Status >= 400 || status == "fail" && rec.Status < 400 || status == "cache" && !rec.Cache ||
-			kw != "" && !strings.Contains(strings.ToLower(strings.Join([]string{rec.Text, rec.Voice, rec.Err, rec.Model, rec.IP}, "\n")), kw) {
+			kw != "" && !strings.Contains(strings.ToLower(strings.Join([]string{rec.Text, rec.Voice, rec.Err, rec.Model, rec.Kind, rec.IP, rec.Egress, rec.ExitIP}, "\n")), kw) {
 			continue
 		}
 		total.add(rec)

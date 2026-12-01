@@ -73,6 +73,7 @@ tbody tr:hover td{background:var(--hover)}
 .tag{display:inline-block;padding:1px 8px;border-radius:6px;font-size:12px;font-weight:500;white-space:nowrap}
 .t-ok{background:var(--ok-bg);color:var(--ok)}.t-warn{background:var(--warn-bg);color:var(--warn)}
 .t-err{background:var(--err-bg);color:var(--err)}.t-dim{background:var(--dim-bg);color:var(--sub)}
+.t-kind{background:var(--brand-bg);color:var(--brand)}
 .hint{color:var(--sub);font-size:12.5px}
 .err-box{background:var(--err-bg);border:1px solid var(--err);color:var(--err);border-radius:8px;padding:10px 14px;margin-top:12px;white-space:pre-wrap;display:none}
 .row{display:flex;gap:12px;flex-wrap:wrap}.row>div{flex:1;min-width:140px}
@@ -1079,8 +1080,8 @@ function reqTable(items,compact){
   return '<thead><tr><th>时间</th><th>调用方</th><th>账号</th><th>模型 · 声音</th><th>内容</th><th>结果</th><th>耗时</th>'+(compact?'':'<th></th>')+'</tr></thead><tbody>'+items.map(function(r){
     reqs[r.id]=r;
     return '<tr class="click" data-req="'+r.id+'"><td class="num">'+fmtTime(r.t)+'</td>'+
-      '<td style="white-space:nowrap">'+esc(r.key||'未带 key')+' <span class="tag t-dim">'+esc(EP[r.ep]||r.ep)+'</span></td>'+
-      '<td style="white-space:nowrap">'+esc(r.account||'—')+(r.egress?' <span class="tag t-dim" title="出口 '+esc(r.egress)+(r.identity?'；身份 '+esc(r.identity):'')+'">'+esc(r.egress)+'</span>':'')+'</td>'+
+      '<td style="white-space:nowrap">'+esc(r.key||'未带 key')+' <span class="tag t-dim">'+esc(EP[r.ep]||r.ep)+'</span>'+(r.kind?' <span class="tag t-kind">'+esc(r.kind)+'</span>':'')+'</td>'+
+      '<td style="white-space:nowrap">'+esc(r.account||'—')+(r.egress?' <span class="tag t-dim" title="出口 '+esc(r.egress)+(r.exit_ip?' · 出站 IP '+esc(r.exit_ip):'')+(r.identity?'；身份 '+esc(r.identity):'')+'">'+esc(r.egress)+'</span>':'')+'</td>'+
       '<td><div class="ell">'+esc(r.model||'')+(r.ep==='media'?'':' · '+esc(voiceName(r.voice)))+'</div></td>'+
       '<td class="fill"><div class="ell">'+(r.text?esc(r.text):'<span class="hint">'+r.chars+' 字</span>')+'</div></td>'+
       '<td style="white-space:nowrap">'+(r.status<400?'<span class="tag t-ok">成功</span>':'<span class="tag t-err" title="'+esc(r.err)+'">失败 '+r.status+'</span>')+(r.cache?' <span class="tag t-dim">缓存</span>':'')+'</td>'+
@@ -1105,9 +1106,12 @@ function playReq(btn){
 function openReq(id){
   var r=reqs[id]; if(!r) return;
   var vn=voiceName(r.voice), rows=[
-    ['时间',new Date(r.t).toLocaleString()],['调用方',(r.key||'未带 key')+' · '+(EP[r.ep]||r.ep)+(r.ip?' · '+r.ip:'')],
+    ['时间',new Date(r.t).toLocaleString()],['调用方',(r.key||'未带 key')+' · '+(EP[r.ep]||r.ep)],
+    ['类型',r.kind||'—'],
+    ['入站 IP',r.ip||'—(没拿到来源地址)'],
+    ['出站',(r.egress||'直连')+(r.exit_ip?' · '+r.exit_ip:'')+(r.egress&&!r.exit_ip?' · IP 未知(出口还没探过)':'')],
+    ['身份',r.identity||'—'],
     ['账号',r.account||'—(命中缓存或官方 API,没用账号)'],
-    ['出口 / 身份',(r.egress||'—')+(r.identity?' · '+r.identity:'')],
     ['模型',r.model||'—'],
     ['声音',vn+(r.voice&&vn!==r.voice?'('+r.voice+')':'')],
     ['结果',(r.status<400?'成功':'失败')+' · HTTP '+r.status+(r.cache?' · 命中缓存,没扣额度':'')],
@@ -1265,7 +1269,8 @@ var SETS=[
     ['FISH_WEB_TOKEN','兜底网页 token','','账号库里没有可用账号时用它','pw']]],
   ['请求记录',[
     ['REQUEST_LOG_MAX','保留条数','5000','0 = 不再记录'],
-    ['REQUEST_LOG_TEXT','记录文字内容','1','记前 200 字,方便排查;关了只记字数','sw']]]
+    ['REQUEST_LOG_TEXT','记录文字内容','1','记前 200 字,方便排查;关了只记字数','sw'],
+    ['REQUEST_LOG_LINE','逐条请求日志','1','每条请求在「运行日志」留一行:类型(文生图/图生图/…)+ 入站/出站 IP + 账号;高频部署想少刷屏可关','sw']]]
 ];
 var SETMAP={}, setVals={}, setEnv={};
 SETS.forEach(function(g){g[1].forEach(function(s){SETMAP[s[0]]=s})});
