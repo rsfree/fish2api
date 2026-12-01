@@ -415,8 +415,9 @@ POST /v1/images/generations
 `refImages:[{id,role:"ref",objectKey}]` 随计价和下单一起发；`objectKey` 与账号绑定，
 **换号会自动重传**。载体字节按 mime 嗅探校验，非图片直接 400。
 
-> ⚠️ 上游各模型族的 edit 支持不一致：`seedream-5-0` / `seedream-4-5` 实测可用；
-> `nano-banana-2-1` 的 edit 会被上游 `enqueue_failed` 拒（网关原样上报，不吞错）。
+> 上游各模型族的 edit 入参不同：`seedream` 系只认 `refImages`；Gemini 系
+> （`nano-banana*` / `gemini-3-pro-image`）还要求 **`params.reference_assets`**，
+> 网关已按网页端抓到的形状自动补上（`[{objectKey,type:"image"}]`）。
 > 请求体超过 `MAX_REQUEST_BODY_MB`（默认 64）回 **413**，不会误报成 JSON 解析失败。
 
 同步等出图（约 1 分钟，最多 4 分钟），返回：

@@ -282,6 +282,22 @@ func uploadRefImage(ctx context.Context, cred *WebCred, blob refBlob) (string, e
 	return up.ObjectKey, nil
 }
 
+// refAssets 把 refImages 折成上游 params.reference_assets 的形状。
+// 2026-12-01 抓包确认：网页端生成图生图时，params 里必须带
+// `reference_assets:[{objectKey, type:"image"}]`，只给顶层 refImages 时
+// Gemini 系（nano-banana / gemini-3-pro-image）会 enqueue_failed
+// `Invalid input.reference_assets: required.`；seedream 系不读这个字段。
+func refAssets(refs []refImage) []map[string]string {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]map[string]string, 0, len(refs))
+	for _, r := range refs {
+		out = append(out, map[string]string{"objectKey": r.ObjectKey, "type": "image"})
+	}
+	return out
+}
+
 // uploadRefBlobs 把解码后的图逐张传上去，返回 refImages；顺序与输入一致。
 func uploadRefBlobs(ctx context.Context, cred *WebCred, blobs []refBlob) ([]refImage, error) {
 	out := make([]refImage, 0, len(blobs))

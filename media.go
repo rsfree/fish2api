@@ -203,6 +203,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 
 		// 0) 参考图上传:objectKey 与账号绑定,换号必须重传,所以放在选号之后。
 		var refs []refImage
+		genParams := params
 		if len(blobs) > 0 {
 			rctx, rcancel := refCtx(ctx)
 			refs, err = uploadRefBlobs(rctx, cred, blobs)
@@ -213,6 +214,14 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			priceBody.RefImages = refs
+			// 网页端的真实形状:params 里要带 reference_assets,只给顶层 refImages
+			// 时 Gemini 系（nano-banana / gemini-3-pro-image）会 enqueue_failed。
+			genParams = maps.Clone(params)
+			genParams["reference_assets"] = refAssets(refs)
+			if in.Prompt != "" {
+				genParams["prompt"] = in.Prompt // 网页端 prompt 同时放 params 里
+			}
+			priceBody.Params = genParams
 		}
 
 		// 1) 计价(上游要求下单时带 expectedCredits 与 pricingVersion 锁价)
@@ -239,7 +248,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 			"variantKey":      in.Variant,
 			"mode":            in.Mode,
 			"count":           in.Count,
-			"params":          params,
+			"params":          genParams,
 			"prompt":          in.Prompt,
 			"clientRequestId": uuid.NewString(),
 			"expectedCredits": price.Credits,

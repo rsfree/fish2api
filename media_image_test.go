@@ -202,6 +202,21 @@ func TestImageRefsEndToEnd(t *testing.T) {
 		if b["variantKey"] != "edit" {
 			t.Fatalf("%s 的变体应是 edit,得到 %v", tag, b["variantKey"])
 		}
+		// params.reference_assets 是 Gemini 系 edit 的硬要求（抓包 2026-12-01）
+		pp, _ := b["params"].(map[string]any)
+		assets, ok := pp["reference_assets"].([]any)
+		if !ok || len(assets) != 2 {
+			t.Fatalf("%s 的 params.reference_assets 应有两项,得到 %#v", tag, pp["reference_assets"])
+		}
+		for i, raw := range assets {
+			a := raw.(map[string]any)
+			if a["type"] != "image" {
+				t.Fatalf("%s 第 %d 项 type 应是 image: %#v", tag, i, a)
+			}
+			if want := fmt.Sprintf("media_gen_ref/t/%d.png", i+1); a["objectKey"] != want {
+				t.Fatalf("%s 第 %d 项 objectKey=%v,想要 %s（保序）", tag, i, a["objectKey"], want)
+			}
+		}
 		refs, ok := b["refImages"].([]any)
 		if !ok || len(refs) != 2 {
 			t.Fatalf("%s 应带两张 refImages,得到 %#v", tag, b["refImages"])
