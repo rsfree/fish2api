@@ -486,48 +486,95 @@ func handleWebMediaStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, pollMediaGroup(r.Context(), cred, gid, wait))
 }
 
+// mediaPollInterval 结果轮询间隔;测试里调小,免得等真实的 4 秒。
+var mediaPollInterval = 4 * time.Second
+
 // pollMediaGroup 轮询任务组到完成或超时;返回上游最终 JSON。
+//
+// 偶发故障分两类,不能一视同仁(线上实测:4 分钟等待里一次网络抖动就让整单 502):
+//   - 4xx(任务不存在/无权查)与"调用方断开/出口熔断":确定性结果,立即返回;
+//   - 网络错误与 5xx:临时性故障,容忍连错 maxPollFails 次后继续等 —— 任务在上游
+//     还在跑,提前放弃等于让调用方白等又拿不到结果。拿到一次 200 就把计数清零。
+//
+// 真正的"任务失败"是 done + failed 分支,不在这里判。
 func pollMediaGroup(ctx context.Context, cred *WebCred, groupID string, maxWait time.Duration) any {
 	deadline := time.Now().Add(maxWait)
+	fails := 0
+	const maxPollFails = 3
 	for {
-		resp, err := upRequest(ctx, cred, "GET", "/task/group/"+groupID, webHeaders(cred), nil)
-		if err != nil {
-			return map[string]any{"error": err.Error()}
-		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return map[string]any{"status": resp.StatusCode, "body": json.RawMessage(validMediaJSON(b))}
-		}
-		var d struct {
-			Status  string `json:"status"`
-			Results []struct {
-				Status    string `json:"status"`
-				MediaItem *struct {
-					URL  string `json:"url"`
-					Type string `json:"type"`
-				} `json:"mediaItem"`
-				FailureReason string `json:"failureReason"`
-			} `json:"results"`
-		}
-		if json.Unmarshal(b, &d) != nil {
-			return map[string]any{"error": "轮询响应解析失败"}
-		}
-		done := len(d.Results) > 0
-		for _, r := range d.Results {
-			if r.Status != "done" && r.Status != "failed" {
-				done = false
+		body, status, err := fetchMediaGroup(ctx, cred, groupID)
+		switch {
+		case err != nil:
+			if !retriablePollErr(err) {
+				return map[string]any{"error": err.Error()}
+			}
+			if fails++; fails >= maxPollFails {
+				return map[string]any{"error": fmt.Sprintf("连续 %d 次查不到任务状态: %v", fails, err)}
+			}
+		case status >= 500:
+			if fails++; fails >= maxPollFails {
+				return map[string]any{"status": status, "body": json.RawMessage(validMediaJSON(body))}
+			}
+		case status != 200:
+			return map[string]any{"status": status, "body": json.RawMessage(validMediaJSON(body))}
+		default:
+			fails = 0 // 拿到 200 就翻篇
+			if done, out := mediaGroupResult(body); done || time.Now().After(deadline) {
+				return out
 			}
 		}
-		if done || time.Now().After(deadline) {
-			return json.RawMessage(signMediaURLs(b))
+		if time.Now().After(deadline) {
+			return map[string]any{"error": "等待超时"}
 		}
 		select {
 		case <-ctx.Done():
 			return map[string]any{"error": "等待超时"}
-		case <-time.After(4 * time.Second):
+		case <-time.After(mediaPollInterval):
 		}
 	}
+}
+
+// fetchMediaGroup 查一次任务组。
+func fetchMediaGroup(ctx context.Context, cred *WebCred, groupID string) ([]byte, int, error) {
+	resp, err := upRequest(ctx, cred, "GET", "/task/group/"+groupID, webHeaders(cred), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return b, resp.StatusCode, nil
+}
+
+// mediaGroupResult 解析一次任务组响应:done = 每一张图都到了终态(done/failed);
+// out 是回给调用方的视图(结果 URL 已签名)。
+func mediaGroupResult(b []byte) (bool, any) {
+	var d struct {
+		Status  string `json:"status"`
+		Results []struct {
+			Status    string `json:"status"`
+			MediaItem *struct {
+				URL  string `json:"url"`
+				Type string `json:"type"`
+			} `json:"mediaItem"`
+			FailureReason string `json:"failureReason"`
+		} `json:"results"`
+	}
+	if json.Unmarshal(b, &d) != nil {
+		return true, map[string]any{"error": "轮询响应解析失败"}
+	}
+	done := len(d.Results) > 0
+	for _, r := range d.Results {
+		if r.Status != "done" && r.Status != "failed" {
+			done = false
+		}
+	}
+	return done, json.RawMessage(signMediaURLs(b))
+}
+
+// retriablePollErr 轮询错误里哪些值得再试:调用方断开与出口熔断都是确定性状态,重试无意义。
+func retriablePollErr(err error) bool {
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, errEgressBlocked) && !errors.Is(err, errEgressUnavailable)
 }
 
 // handleWebMediaFile GET /api/web/media/file?url=<R2地址>&sig=<签名>:代理下载结果文件;

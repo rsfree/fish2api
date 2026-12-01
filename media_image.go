@@ -238,7 +238,49 @@ type refUpload struct {
 }
 
 // uploadRefImage 把一张图传到上游，返回 object_key（幂等于同一账号）。
+//
+// 两步都可能撞上临时故障（线上实测:出口 shim 回 503 "Service Unavailable" 让整单 502）:
+// 申请 upload-url 与 PUT 都是幂等的重发动作,所以对网络错误/5xx 做一次短退避重试;
+// 4xx(参数不合法、对象不存在)是确定性拒绝,立即返回,不浪费一次往返。
 func uploadRefImage(ctx context.Context, cred *WebCred, blob refBlob) (string, error) {
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		key, err := uploadRefImageOnce(ctx, cred, blob)
+		if err == nil {
+			return key, nil
+		}
+		lastErr = err
+		if !retriableUploadErr(err) || attempt == 2 {
+			break
+		}
+		select { // 退避 300ms;调用方已取消就别等
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	return "", lastErr
+}
+
+// retriableUploadErr 只有网络层错误与 5xx 值得重发;4xx 是确定性拒绝。
+func retriableUploadErr(err error) bool {
+	var se *errUploadStatus
+	if errors.As(err, &se) {
+		return se.code >= 500
+	}
+	return true // 纯网络错误
+}
+
+// errUploadStatus 带状态码的上传失败(申请 upload-url 或 PUT 阶段)。
+// 刻意不实现 Unwrap:重试判定只看状态码,别让它被 errors.Is 折叠成别的含义。
+type errUploadStatus struct {
+	code int
+	msg  string
+}
+
+func (e *errUploadStatus) Error() string { return e.msg }
+
+func uploadRefImageOnce(ctx context.Context, cred *WebCred, blob refBlob) (string, error) {
 	payload, _ := json.Marshal(map[string]any{
 		"purpose": "media_ref_image", "file_name": blob.Name,
 		"file_size": len(blob.Data), "content_type": blob.Type,
@@ -250,7 +292,8 @@ func uploadRefImage(ctx context.Context, cred *WebCred, blob refBlob) (string, e
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("获取参考图上传地址返回 %d: %s", resp.StatusCode, cut(string(b), 200))
+		return "", &errUploadStatus{code: resp.StatusCode,
+			msg: fmt.Sprintf("获取参考图上传地址返回 %d: %s", resp.StatusCode, cut(string(b), 200))}
 	}
 	var up refUpload
 	if err := json.Unmarshal(b, &up); err != nil {
@@ -277,7 +320,7 @@ func uploadRefImage(ctx context.Context, cred *WebCred, blob refBlob) (string, e
 	defer ur.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(ur.Body, 1<<20))
 	if ur.StatusCode >= 300 {
-		return "", fmt.Errorf("上传参考图返回 %d", ur.StatusCode)
+		return "", &errUploadStatus{code: ur.StatusCode, msg: fmt.Sprintf("上传参考图返回 %d", ur.StatusCode)}
 	}
 	return up.ObjectKey, nil
 }

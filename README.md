@@ -421,6 +421,11 @@ POST /v1/images/generations
 > （`nano-banana*` / `gemini-3-pro-image`）还要求 **`params.reference_assets`**，
 > 网关已按网页端抓到的形状自动补上（`[{objectKey,type:"image"}]`）。
 > 请求体超过 `MAX_REQUEST_BODY_MB`（默认 64）回 **413**，不会误报成 JSON 解析失败。
+>
+> **偶发故障容错**：申请上传地址与 PUT 都是幂等重发，遇到网络错误或 5xx 会**重试一次**
+> （300ms 退避）；4xx 是确定性拒绝，立即返回。结果轮询同理：网络抖动与 5xx 容忍连错
+> 3 次（拿到一次 200 即清零），4xx 与出口熔断立即返回——不会因为一次抖动就把还在跑的
+> 任务判死。
 
 同步等出图（约 1 分钟，最多 4 分钟），返回：
 
