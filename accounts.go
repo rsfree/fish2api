@@ -106,6 +106,7 @@ type Account struct {
 	ImageDay      string    `json:"image_day,omitempty"`  // 生图计数的本地日期 YYYY-MM-DD;跨天自动归零
 	ImageUsed     int       `json:"image_used,omitempty"` // 当天已下单的图片张数;非会员号 fish 免费档每天 3 张
 	Plan          string    `json:"plan,omitempty"`       // free / plus / pro;来自上游 entitlements
+	PlanOverride  string    `json:"plan_override,omitempty"` // 面板手动指定套餐;空 = 用上游识别结果
 	ImageLimit    *int      `json:"image_limit,omitempty"` // 上游给的每日图片上限;nil 且 EntSync>0 表示不限(会员)
 	EntSync       float64   `json:"ent_sync,omitempty"`   // 上次同步 entitlements 的时间(unix 秒)
 	// ImageBlockedUntil 上游 RISK_DAILY_LIMIT 风控日限额的截止(UTC 次日 0 点);
@@ -247,6 +248,20 @@ func (s *AccountStore) SetProvider(name, provider string) bool {
 	return a != nil
 }
 
+// SetPlan 面板手动指定账号套餐("" = 跟随上游识别, free/plus/pro = 强制)。
+// 改完清掉 EntSync,让下一轮刷新重新拉上游额度,避免旧的 ImageLimit 立刻覆盖手选结果。
+func (s *AccountStore) SetPlan(name, plan string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return false
+	}
+	a.PlanOverride = plan
+	a.EntSync = 0
+	return true
+}
+
 // Invalidate 上游明确拒绝(401)后丢掉 token,让轮询不再选到它。
 func (s *AccountStore) Invalidate(name, reason string) {
 	s.mu.Lock()
@@ -260,17 +275,30 @@ func (s *AccountStore) Invalidate(name, reason string) {
 // imageDailyLimit 未知套餐的兜底每日图片上限(fish 免费档 3 张/天);上游规则变了改环境变量即可。
 func imageDailyLimit() int { return envInt("IMAGE_DAILY_LIMIT", 3) }
 
-// imageLimit 该账号的每日图片上限;0 = 不限。以上游 entitlements 为准 ——
-// 会员(plus/pro)的 dailyImage.limit 是 null,不能拿免费档的 3 张去卡它。
+// memberImageDailyLimit 会员号(plus/pro)的每日生图上限;0 = 不限。
+// 上游 entitlements 对会员给的是 dailyImage.limit=null,默认就按不限走;
+// 想给会员号也设一个软上限,面板「设置」里填正数即可。
+func memberImageDailyLimit() int { return envIntZero("MEMBER_IMAGE_DAILY_LIMIT", 0) }
+
+// imageLimit 该账号的每日图片上限;0 = 不限。优先级:
+//  1. 面板手动指定的套餐(PlanOverride)优先,用于纠正上游识别错误;
+//  2. 自动模式以上游 entitlements 为准(免费 3 张 / 会员 null 即不限);
+//  3. 还没同步过时按本地兜底:会员不限,其余走 IMAGE_DAILY_LIMIT。
 func (a *Account) imageLimit() int {
+	switch a.PlanOverride {
+	case "free":
+		return imageDailyLimit()
+	case "plus", "pro":
+		return memberImageDailyLimit()
+	}
 	if a.ImageLimit != nil {
 		return *a.ImageLimit
 	}
 	if a.EntSync > 0 { // 同步过、limit 仍为 null:上游明确不限
-		return 0
+		return memberImageDailyLimit()
 	}
 	if a.Plan == "plus" || a.Plan == "pro" {
-		return 0
+		return memberImageDailyLimit()
 	}
 	return imageDailyLimit()
 }
@@ -705,7 +733,7 @@ func (s *AccountStore) view(a *Account) map[string]any {
 		"name": a.Name, "email": a.Email, "has_password": a.Password != "", "provider": a.Provider,
 		"status": a.Status, "usable": s.usable(a), "credit_out": a.CreditOut != nil, "last_error": a.LastError, "user_id": a.UserID,
 		"image_left": a.imageLeft(), "image_limit": a.imageLimit(), // image_limit=0 表示不限(会员)
-		"plan": a.Plan,
+		"plan": a.Plan, "plan_override": a.PlanOverride,
 		"cooldown_seconds": max(0, int(time.Until(a.cooldownUntil).Seconds())),
 		"image_blocked_seconds": max(0, int(time.Until(a.ImageBlockedUntil).Seconds())),
 		"team_id": a.TeamID, "workspace_id": a.WorkspaceID,

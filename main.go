@@ -1054,20 +1054,35 @@ func verifyAndPush(w http.ResponseWriter, name string) bool {
 // handleAccountPatch 改账号设置,目前只有 provider(自动续期方式)。
 func handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Provider string `json:"provider"`
+		Provider *string `json:"provider"`
+		Plan     *string `json:"plan"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
-	if in.Provider != "" && in.Provider != "github" && in.Provider != "google" {
-		fail(w, 400, "provider 只能是空、github 或 google")
-		return
-	}
 	name := r.PathValue("name")
-	if !store.SetProvider(name, in.Provider) {
-		fail(w, 404, "账号不存在: "+name)
-		return
+	if in.Provider != nil {
+		if *in.Provider != "" && *in.Provider != "github" && *in.Provider != "google" {
+			fail(w, 400, "provider 只能是空、github 或 google")
+			return
+		}
+		if !store.SetProvider(name, *in.Provider) {
+			fail(w, 404, "账号不存在: "+name)
+			return
+		}
+	}
+	if in.Plan != nil {
+		switch *in.Plan {
+		case "", "free", "plus", "pro":
+		default:
+			fail(w, 400, "plan 只能是空(自动)、free、plus 或 pro")
+			return
+		}
+		if !store.SetPlan(name, *in.Plan) {
+			fail(w, 404, "账号不存在: "+name)
+			return
+		}
 	}
 	store.Save()
 	writeJSON(w, 200, store.View(name))

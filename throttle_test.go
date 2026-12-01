@@ -510,3 +510,31 @@ func TestThawClearsAllFreezeState(t *testing.T) {
 		t.Fatal("不存在的账号不应返回 true")
 	}
 }
+
+// 面板手动套餐优先于上游识别;会员上限可通过 MEMBER_IMAGE_DAILY_LIMIT 调整。
+func TestPlanOverrideAndMemberLimit(t *testing.T) {
+	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
+	t.Setenv("IMAGE_DAILY_LIMIT", "3")
+	lim := 3
+	s := NewAccountStore()
+	s.Accounts = []*Account{{
+		Name: "a", Token: "tok", Status: "ok", Plan: "free",
+		ImageLimit: &lim, EntSync: float64(time.Now().Unix()),
+	}}
+
+	if got := s.Accounts[0].imageLeft(); got != 3 {
+		t.Fatalf("自动模式应取上游 limit=3,得到 %d", got)
+	}
+	s.SetPlan("a", "plus")
+	if got := s.Accounts[0].imageLeft(); got != -1 {
+		t.Fatalf("手动标为会员后应不限,得到 %d", got)
+	}
+	t.Setenv("MEMBER_IMAGE_DAILY_LIMIT", "5")
+	if got := s.Accounts[0].imageLeft(); got != 5 {
+		t.Fatalf("会员软上限应生效为 5,得到 %d", got)
+	}
+	s.SetPlan("a", "free")
+	if got := s.Accounts[0].imageLeft(); got != 3 {
+		t.Fatalf("手动标回免费应回到 3,得到 %d", got)
+	}
+}

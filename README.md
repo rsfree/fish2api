@@ -75,6 +75,7 @@ Fish 的网页 token 等同账号登录态，拿到 token 就能用这个账号�
 | `LOGIN_NO_SANDBOX` | `0` | `1` = 给浏览器加 `--no-sandbox`。容器里以 root 运行会自动加；受限的本地环境（Chrome 沙箱被拦，表现为页面一建就 EOF）可手动打开。 |
 | `LOGIN_DEBUG` | `0` | `1` = 登录时打印指纹快照、`/user/token` 请求的 recaptcha 长度与响应码，排查评分问题用。 |
 | `IMAGE_DAILY_LIMIT` ✎ | `3` | 免费号的兜底每日生图张数。实际上限以上游 `entitlements` 的 `dailyImage.limit` 为准；会员（plus/pro）该值为 `null`，不限。用完的号只在生图轮询里跳过，合成（TTS）不受影响。 |
+| `MEMBER_IMAGE_DAILY_LIMIT` ✎ | `0` | 会员号（plus/pro）的每日生图上限；`0` = 不限（与上游 `dailyImage.limit=null` 一致）。想给会员号加一道软上限就填正数。账号行也可手动把某个号标成 free/plus/pro，覆盖上游识别结果。 |
 
 旧的本地模式（在电脑上直接跑、弹窗登录、把 token 推给服务器）已不再维护，相关变量 `PUSH_URL` / `PUSH_KEY`、`LOGIN_HEADLESS`、`LOGIN_TIMEOUT_SECONDS`、`LOGIN_INTERACTIVE_TIMEOUT_SECONDS`、`RECAPTCHA_HEADED`、`TOKEN_REFRESH_MARGIN_SECONDS` 只在那种模式下有用。
 

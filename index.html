@@ -568,6 +568,12 @@ function renderAccounts(){
       if(health.browser_login) btns+='<button class="sm" data-act="interactive">弹窗登录</button> ';
       btns+='<button class="sm" data-act="remote">远程登录</button> ';
     }
+    var planSel=function(v){return (a.plan_override||'')===v?' selected':''};
+    btns+='<select class="sm" data-act="plan" title="套餐:自动跟随上游 entitlements;也可手动纠正">'+
+      '<option value=""'+planSel('')+'>套餐:自动'+(a.plan?'('+esc(a.plan)+')':'')+'</option>'+
+      '<option value="free"'+planSel('free')+'>套餐:免费</option>'+
+      '<option value="plus"'+planSel('plus')+'>套餐:Plus(不限)</option>'+
+      '<option value="pro"'+planSel('pro')+'>套餐:Pro(不限)</option></select> ';
     btns+='<button class="sm" data-act="token">更新 token</button> <button class="sm" data-act="thaw" title="清冷却、当天生图计数、风控日限额与额度用完标记,立刻放回轮询">解冻</button> <button class="sm danger" data-act="del">删除</button>';
     var plan=a.plan?' <span class="tag t-dim">'+esc(a.plan)+'</span>':'';
     var imgTag=a.image_limit>0
@@ -611,10 +617,11 @@ function thawAccount(name){
     .then(loadAll);
 }
 $('accTable').onchange=function(e){
-  var s=e.target.closest('select[data-act=provider]'); if(!s) return;
-  var name=s.closest('tr').dataset.name, v=s.value;
-  apiJSON('/api/accounts/'+encodeURIComponent(name),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:v})})
-    .then(function(){toast(v?'✓ 续期方式改为 '+v+';第一次请点「弹窗登录」用它登一次':'✓ 续期方式改为密码')})
+  var s=e.target.closest('select[data-act]'); if(!s) return;
+  var name=s.closest('tr').dataset.name, act=s.dataset.act, v=s.value;
+  var body=act==='plan'?{plan:v}:{provider:v};
+  apiJSON('/api/accounts/'+encodeURIComponent(name),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(function(){toast(act==='plan'?'✓ 套餐已设为 '+(v||'自动')+(v?'(本地额度按此套餐算)':'') : (v?'✓ 续期方式改为 '+v+';第一次请点「弹窗登录」用它登一次':'✓ 续期方式改为密码'))})
     .catch(function(e){toast('✗ '+e.message)}).then(loadAll);
 };
 $('refreshBal').onclick=function(){balances={};renderAccounts();accounts.forEach(function(a){if(a.usable)loadBalance(a.name)})};
@@ -1168,7 +1175,8 @@ var SETS=[
     ['TOKEN_VERIFY_INTERVAL_SECONDS','token 验证间隔(秒)','600','多久向 fish 确认一次 token 还能用,失效的提前踢掉'],
     ['ACCOUNT_COOLDOWN_SECONDS','失败冷却(秒)','30','账号被 fish 限流后冷却的基数,连续 429 翻倍,封顶见下一项'],
     ['ACCOUNT_COOLDOWN_MAX_SECONDS','冷却封顶(秒)','300','本地指数退避最多这么久;上游 Retry-After 更长时仍按上游'],
-    ['IMAGE_DAILY_LIMIT','免费号生图兜底(张/天)','3','实际上限以上游 entitlements 为准;会员 dailyImage.limit=null,不受此项限制']]],
+    ['IMAGE_DAILY_LIMIT','免费号生图兜底(张/天)','3','实际上限以上游 entitlements 为准;会员 dailyImage.limit=null,不受此项限制'],
+    ['MEMBER_IMAGE_DAILY_LIMIT','会员号生图上限(张/天)','0','0 = 不限(上游会员额度就是 null);填正数给会员号加一道软上限']]],
   ['结果缓存',[
     ['CACHE_MAX_MB','缓存上限(MB)','256','同样的文字 + 声音 + 参数直接回放,不扣额度;0 = 关闭'],
     ['CACHE_MAX_ITEM_MB','单条上限(MB)','16','比这大的音频不缓存'],
