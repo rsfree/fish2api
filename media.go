@@ -352,7 +352,7 @@ func handleWebMediaGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	if groupID == "" {
 		if errors.Is(pickErr, errNoImageQuota) { // 有号可用,只是今天的生图额度都用完了:不是鉴权失败
-			fail(w, 429, fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit()))
+			fail(w, 429, pickErr.Error()) // 带池子空的其他原因明细,不要重新拼文案
 			return
 		}
 		if pickErr != nil { // 第二次换号时全在冷却 / 排队超时:把准确的 Retry-After 交给调用方

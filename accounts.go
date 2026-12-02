@@ -122,7 +122,12 @@ type Account struct {
 	ForceImage bool `json:"force_image,omitempty"`
 	// Quarantine 人工隔离:不进轮询，但保留 token/密码/profile，方便过一段时间再放回。
 	// P0 实测 11 个免费号是账号维度低分，换 IP 也救不回来；隔离它们，别占新出口。
-	Quarantine    bool      `json:"quarantine,omitempty"`
+	Quarantine bool `json:"quarantine,omitempty"`
+	// Weight 加权轮询的权重,1..100,空/0 按 1 处理(平权)。只影响新分配,
+	// 不改粘性窗口:同一调用方 10 分钟内仍固定一个号,要让权重真正生效得多调用方。
+	// 权重别设太悬殊(建议 2:1~3:1):多号的价值在分散额度与指纹,不是把流量压给单号。
+	Weight        int       `json:"weight,omitempty"`
+	curWeight     int       // SWRR 的累计值,仅内存;不进 json、重启从 0 开始
 	lastAttempt   time.Time // 上次自动登录失败的时间,用于退避
 	cooldownUntil time.Time // 账号级冷却:所有能力一起停。只有账号本身失效才该用,日常 429/5xx 走 modelCool
 	failStreak    int       // 账号级连续失败次数,决定指数退避档位;一次成功就清零
@@ -274,7 +279,6 @@ type AccountStore struct {
 	mu       sync.Mutex
 	loginMu  sync.Mutex // 同一时间只开一个登录浏览器
 	path     string
-	rr       int
 	sticky   map[string]stickyPick // 调用方 → 当前账号(见 stickyTTL)
 	Accounts []*Account            `json:"accounts"`
 }
@@ -474,6 +478,19 @@ func (s *AccountStore) SetQuarantine(name string, on bool) bool {
 	return true
 }
 
+// SetWeight 设置账号在加权轮询里的权重;1 = 平权,最大 100(见 handleAccountPatch 的校验)。
+// 权重只影响"下一次分配到谁",不会打断已有的粘性绑定。
+func (s *AccountStore) SetWeight(name string, w int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.find(name)
+	if a == nil {
+		return false
+	}
+	a.Weight = w
+	return true
+}
+
 // Invalidate 上游明确拒绝(401)后丢掉 token,让轮询不再选到它。
 func (s *AccountStore) Invalidate(name, reason string) {
 	s.mu.Lock()
@@ -515,6 +532,14 @@ func (a *Account) imageLimit() int {
 	return imageDailyLimit()
 }
 
+// dayKey 生图计数的"今天"。固定 UTC,不用容器本地时区。
+//
+// 理由:上游的日配额与风控限额都按 UTC 日界结算(见 BlockImageToday),本地记账必须
+// 用同一把尺子。容器 TZ 是给浏览器指纹用的(跟随出口 IP 所在国),拿它当日界会让
+// 额度重置时间随出口漂移 —— 实测 TZ=America/Los_Angeles 时免费额度被推迟到北京
+// 16:00 才恢复,比上游晚了 8 小时。
+func dayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
+
 // imageLeft 今天还剩几张;-1 = 不限。只读:跨天时按日期过滤,不改字段(写盘发生在 NoteImageGenerated)。
 func (a *Account) imageLeft() int {
 	lim := a.imageLimit()
@@ -522,7 +547,7 @@ func (a *Account) imageLeft() int {
 		return -1
 	}
 	used := 0
-	if a.ImageDay == time.Now().Format("2006-01-02") {
+	if a.ImageDay == dayKey(time.Now()) {
 		used = a.ImageUsed
 	}
 	if left := lim - used; left > 0 {
@@ -542,7 +567,7 @@ func (s *AccountStore) NoteImageGenerated(name string, n int) {
 	if a == nil {
 		return
 	}
-	today := time.Now().Format("2006-01-02")
+	today := dayKey(time.Now())
 	if a.ImageDay != today {
 		a.ImageDay, a.ImageUsed = today, 0
 	}
@@ -563,7 +588,7 @@ func (s *AccountStore) MarkImageExhausted(name string) {
 	if lim <= 0 {
 		return
 	}
-	a.ImageDay, a.ImageUsed = time.Now().Format("2006-01-02"), lim
+	a.ImageDay, a.ImageUsed = dayKey(time.Now()), lim
 }
 
 // BlockImageToday 上游回 RISK_DAILY_LIMIT(风控日限额)时调用:挡到 UTC 次日 0 点。
@@ -791,7 +816,7 @@ func (s *AccountStore) SyncEntitlements(cred *WebCred) error {
 		a.ImageLimit = d.DailyImage.Limit
 	}
 	a.Plan = d.Plan
-	a.ImageDay = time.Now().Format("2006-01-02")
+	a.ImageDay = dayKey(time.Now())
 	a.ImageUsed = d.DailyImage.Used
 	return nil
 }
@@ -878,8 +903,47 @@ func (e *coolingError) Error() string {
 }
 
 // errNoImageQuota 所有可用账号今天的生图额度都已用完。这是当日确定性事实,重试无用,
-// 也不该按鉴权失败(401)回给调用方。
+// 也不该按鉴权失败(401)回给调用方。文案由 poolEmptyError 现拼(要带上其他阻塞原因),
+// 这里只用于分类。
 var errNoImageQuota = errors.New("可用账号今天的生图额度都用完了")
+
+// errAllQuarantined 池子空是因为号都被人工隔离 —— 不会自动恢复,必须人点「放回」。
+var errAllQuarantined = errors.New("可用账号都被人工隔离了")
+
+// errNoUsableAccount 池子里一个能用的号都没有,且不是隔离/出口/额度能解释的
+// (通常是没登录、token 失效或套餐余额用完)。
+var errNoUsableAccount = errors.New("没有可用账号:用 X-Account 指定账号、X-Fish-Web-Token 直接给 token,或先添加账号并登录")
+
+// poolEmptyError 池子为空的完整解释。kind 决定 errors.Is 的分类与 HTTP 状态码,
+// causes 把每个阻塞原因和数量都列出来。
+//
+// 为什么不能只报一个数字:线上出现过 16 个号里 13 个被人工隔离、1 个套餐余额用完,
+// 却回「生图额度都用完了」——调用方按额度去等第二天,真正该做的是点「放回」。
+type poolEmptyError struct {
+	kind   error
+	causes []string
+}
+
+func (e *poolEmptyError) Error() string {
+	var head string
+	switch e.kind {
+	case errAllQuarantined:
+		head = "可用账号都被人工隔离了;在面板「放回」或加新号"
+	case errNoEgressAccount:
+		head = "可用账号绑定的出口都不可用,检查出口探针或先解绑"
+	case errNoUsableAccount:
+		head = errNoUsableAccount.Error()
+	default:
+		head = fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit())
+	}
+	if len(e.causes) == 0 {
+		return head
+	}
+	return head + "。当前阻塞:" + strings.Join(e.causes, "、")
+}
+
+// Unwrap 让老的 errors.Is(err, errNoImageQuota) 判断继续成立,不必逐个改调用点。
+func (e *poolEmptyError) Unwrap() error { return e.kind }
 
 func findAccount(pool []*Account, name string) *Account {
 	for _, a := range pool {
@@ -897,6 +961,33 @@ func (s *AccountStore) credOf(a *Account) *WebCred {
 	}
 }
 
+// swrrPick 平滑加权轮询(nginx 的 smooth weighted round-robin):
+// 每轮 current += weight,选 current 最大的,选中者 current -= 总权重。
+// 权重全为 1 时退化成顺序轮转,与旧的纯 RR 等价。
+//
+// 与纯 RR 的差别只在"分配到谁":冷却/隔离/额度/出口这些过滤仍由 pick 先做完,
+// 被过滤掉的号不在 pool 里,它的权重自然不参与本轮分配 —— 不需要额外重新归一。
+// 池成员变化后比例会在若干次选号内收敛,长期比例仍等于权重比。
+//
+// 调用方必须持有 AccountStore.mu;pool 必须非空。
+func swrrPick(pool []*Account) *Account {
+	total := 0
+	var best *Account
+	for _, x := range pool {
+		w := x.Weight
+		if w <= 0 { // 账号库被手改成 0/负数时按平权处理,不能让它永远选不中
+			w = 1
+		}
+		x.curWeight += w
+		total += w
+		if best == nil || x.curWeight > best.curWeight {
+			best = x
+		}
+	}
+	best.curWeight -= total
+	return best
+}
+
 func (s *AccountStore) pick(affinity, name string, spend, image bool, key string) (*WebCred, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -912,10 +1003,16 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool, key string
 	}
 
 	var pool, cooling []*Account
-	var quotaOut, egressOut, quarantined int
+	// 每个过滤维度单独计数:空池时全部列出来。只报一个原因会把排障方向带偏。
+	var quotaOut, egressOut, quarantined, creditOut, unusable int
 	now := time.Now()
 	for _, x := range s.Accounts {
-		if !s.usable(x) || (spend && x.CreditOut != nil) {
+		if !s.usable(x) {
+			unusable++
+			continue
+		}
+		if spend && x.CreditOut != nil {
+			creditOut++
 			continue
 		}
 		if x.Quarantine {
@@ -961,16 +1058,30 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool, key string
 			}
 			return nil, &coolingError{retryAfter: time.Until(earliest), key: errKey}
 		}
-		if egressOut > 0 {
-			return nil, errNoEgressAccount
+		// 主因按"最需要人手动处理"排序:隔离(必须点放回)> 出口(修探针或解绑)
+		// > 当天额度(等 UTC 日界)> 通用(补 token / 充值)。
+		var causes []string
+		add := func(n int, what string) {
+			if n > 0 {
+				causes = append(causes, fmt.Sprintf("%d 个%s", n, what))
+			}
 		}
-		if quotaOut > 0 { // 有号可用,只是今天的生图额度都用完了
-			return nil, errNoImageQuota
+		add(unusable, "未登录或 token 失效")
+		add(creditOut, "套餐余额用完")
+		add(quarantined, "被人工隔离")
+		add(egressOut, "绑定的出口不可用")
+		add(quotaOut, "当天生图额度用完")
+
+		kind := errNoUsableAccount
+		switch {
+		case quarantined > 0:
+			kind = errAllQuarantined
+		case egressOut > 0:
+			kind = errNoEgressAccount
+		case quotaOut > 0:
+			kind = errNoImageQuota
 		}
-		if quarantined > 0 {
-			return nil, errors.New("所有可用账号都被人工隔离了；在面板「放回」或加新号")
-		}
-		return nil, errors.New("没有可用账号:用 X-Account 指定账号、X-Fish-Web-Token 直接给 token,或先添加账号并登录")
+		return nil, &poolEmptyError{kind: kind, causes: causes}
 	}
 
 	// 账号粘性:同一个调用方沿用上次的号,避免"每请求换号"这种非真人模式。
@@ -983,8 +1094,7 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool, key string
 		}
 	}
 
-	s.rr++
-	a = pool[s.rr%len(pool)]
+	a = swrrPick(pool)
 	if affinity != "" {
 		if s.sticky == nil {
 			s.sticky = map[string]stickyPick{}
@@ -1051,6 +1161,7 @@ func (s *AccountStore) view(a *Account) map[string]any {
 		"image_left": a.imageLeft(), "image_limit": a.imageLimit(), // image_limit=0 表示不限(会员)
 		"plan": a.Plan, "plan_override": a.PlanOverride,
 		"force_image":           a.ForceImage,
+		"weight":                max(1, a.Weight), // 面板/接口统一看到有效权重,0 也显示 1
 		"cooldown_seconds":      max(0, int(time.Until(a.cooldownUntil).Seconds())), // 账号级:所有能力一起停
 		"model_cooldowns":       a.modelCoolViews(now),                              // 按模型/能力隔离的冷却
 		"image_blocked_seconds": max(0, int(time.Until(a.ImageBlockedUntil).Seconds())),

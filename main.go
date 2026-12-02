@@ -1201,13 +1201,14 @@ func verifyAndPush(w http.ResponseWriter, name string) bool {
 	return true
 }
 
-// handleAccountPatch 改账号设置,目前只有 provider(自动续期方式)。
+// handleAccountPatch 改账号设置:provider(自动续期方式)、plan、force_image、quarantine、weight。
 func handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Provider   *string `json:"provider"`
 		Plan       *string `json:"plan"`
 		ForceImage *bool   `json:"force_image"`
 		Quarantine *bool   `json:"quarantine"`
+		Weight     *int    `json:"weight"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		fail(w, 400, "请求体不是合法 JSON: "+err.Error())
@@ -1251,6 +1252,17 @@ func handleAccountPatch(w http.ResponseWriter, r *http.Request) {
 			logf("账号 %s 已被人工隔离(不进轮询，token/profile 保留)", name)
 		} else {
 			logf("账号 %s 已放回轮询", name)
+		}
+	}
+	if in.Weight != nil {
+		// 1..100:0 会和「不参与」的隔离语义撞车,负数没有意义;上限防止误填把流量全压给单号。
+		if *in.Weight < 1 || *in.Weight > 100 {
+			fail(w, 400, "weight 只能是 1..100(1 = 平权)")
+			return
+		}
+		if !store.SetWeight(name, *in.Weight) {
+			fail(w, 404, "账号不存在: "+name)
+			return
 		}
 	}
 	store.Save()

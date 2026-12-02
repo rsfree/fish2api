@@ -413,7 +413,7 @@ func TestPickImageReportsQuotaExhausted(t *testing.T) {
 	s := NewAccountStore()
 	s.Accounts = []*Account{{
 		Name: "a", Token: "tok", Status: "ok",
-		ImageDay: time.Now().Format("2006-01-02"), ImageUsed: 1,
+		ImageDay: dayKey(time.Now()), ImageUsed: 1,
 	}}
 
 	if _, err := s.PickImage(""); !errors.Is(err, errNoImageQuota) {
@@ -438,7 +438,7 @@ func TestMemberImageQuotaUnlimited(t *testing.T) {
 	t.Setenv("ACCOUNTS_FILE", filepath.Join(t.TempDir(), "accounts.json"))
 	t.Setenv("IMAGE_DAILY_LIMIT", "3")
 	s := NewAccountStore()
-	today := time.Now().Format("2006-01-02")
+	today := dayKey(time.Now())
 	s.Accounts = []*Account{{
 		Name: "vip", Token: "tok", Status: "ok", Plan: "plus",
 		EntSync: float64(time.Now().Unix()), ImageDay: today, ImageUsed: 99,
@@ -488,7 +488,7 @@ func TestThawClearsAllFreezeState(t *testing.T) {
 	bal := 10.0
 	s.Accounts = []*Account{{
 		Name: "a", Token: "tok", Status: "ok",
-		ImageDay: time.Now().Format("2006-01-02"), ImageUsed: 3, CreditOut: &bal,
+		ImageDay: dayKey(time.Now()), ImageUsed: 3, CreditOut: &bal,
 	}}
 	s.Penalize("a", time.Minute, true)
 	s.BlockImageToday("a")
@@ -546,7 +546,7 @@ func TestForceImageIgnoresQuotaAndRisk(t *testing.T) {
 	s := NewAccountStore()
 	s.Accounts = []*Account{{
 		Name: "vip", Token: "tok", Status: "ok", Plan: "free",
-		ImageDay: time.Now().Format("2006-01-02"), ImageUsed: 3,
+		ImageDay: dayKey(time.Now()), ImageUsed: 3,
 		ImageBlockedUntil: time.Now().Add(time.Hour),
 	}}
 

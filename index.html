@@ -595,6 +595,10 @@ function renderAccounts(){
       '<option value="plus"'+planSel('plus')+'>套餐:Plus(不限)</option>'+
       '<option value="pro"'+planSel('pro')+'>套餐:Pro(不限)</option></select> ';
     btns+='<button class="sm" data-act="force" data-on="'+(a.force_image?'1':'0')+'" title="强制参与生图轮询:忽略本地额度与风控挡板,每次生图都会试它">'+(a.force_image?'生图:强制':'生图:自动')+'</button> ';
+    var wOpts=[1,2,3,5,10], wv=a.weight||1, wSel='';
+    if(wOpts.indexOf(wv)<0) wOpts.unshift(wv); // 手填过非常规值的号也要显示当前值,不能被 select 悄悄改成 1
+    wOpts.forEach(function(x){wSel+='<option value="'+x+'"'+(x===wv?' selected':'')+'>权重 '+x+'</option>'});
+    btns+='<select class="sm" data-act="weight" title="加权轮询权重:越大分到越多流量,1 = 平权(默认)。建议 2:1~3:1,别太悬殊 —— 多号的价值在分散额度与指纹。只影响新分配,同一调用方 10 分钟粘性内不变;多 key/多调用方时效果才明显">'+wSel+'</select> ';
     btns+='<button class="sm" data-act="bind" title="给这个账号绑定一个固定出口 IP 和独立身份；留空解绑，输入 auto 自动分配空闲出口">出口/身份</button> <button class="sm" data-act="quarantine" data-on="'+(a.quarantine?'1':'0')+'" title="人工隔离：不进轮询，但保留 token/密码/profile，之后可以放回">'+(a.quarantine?'放回':'隔离')+'</button> <button class="sm" data-act="token">更新 token</button> <button class="sm" data-act="thaw" title="清冷却、当天生图计数、风控日限额与额度用完标记,立刻放回轮询">解冻</button> <button class="sm danger" data-act="del">删除</button>';
     var forceTag=a.force_image?' <span class="tag t-warn" title="强制参与生图,忽略本地额度与风控挡板">强制生图</span>':'';
     var plan=a.plan?' <span class="tag t-dim">'+esc(a.plan)+'</span>':'';
@@ -669,9 +673,15 @@ function thawAccount(name){
 $('accTable').onchange=function(e){
   var s=e.target.closest('select[data-act]'); if(!s) return;
   var name=s.closest('tr').dataset.name, act=s.dataset.act, v=s.value;
-  var body=act==='plan'?{plan:v}:{provider:v};
+  var body=act==='plan'?{plan:v}:(act==='weight'?{weight:parseInt(v,10)}:{provider:v});
   apiJSON('/api/accounts/'+encodeURIComponent(name),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-    .then(function(){toast(act==='plan'?'✓ 套餐已设为 '+(v||'自动')+(v?'(本地额度按此套餐算)':'') : (v?'✓ 续期方式改为 '+v+';第一次请点「弹窗登录」用它登一次':'✓ 续期方式改为密码'))})
+    .then(function(){
+      var msg;
+      if(act==='plan') msg='✓ 套餐已设为 '+(v||'自动')+(v?'(本地额度按此套餐算)':'');
+      else if(act==='weight') msg='✓ '+name+' 的轮询权重设为 '+v+(v==='1'?'(平权)':'');
+      else msg=v?'✓ 续期方式改为 '+v+';第一次请点「弹窗登录」用它登一次':'✓ 续期方式改为密码';
+      toast(msg);
+    })
     .catch(function(e){toast('✗ '+e.message)}).then(loadAll);
 };
 $('refreshBal').onclick=function(){balances={};renderAccounts();accounts.forEach(function(a){if(a.usable)loadBalance(a.name)})};

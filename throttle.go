@@ -28,7 +28,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -326,7 +325,12 @@ func failCredErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, errNoEgressAccount):
 		fail(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, errNoImageQuota):
-		fail(w, http.StatusTooManyRequests, fmt.Sprintf("可用账号今天的生图额度都用完了(当前上限 %d 张/天/号);用 X-Account 指定会员号,或明天再试", imageDailyLimit()))
+		// 直接透 err.Error():里面带了其他阻塞原因(隔离/余额/出口)的计数,
+		// 重新拼文案会把这些明细丢掉,排障又只能看到一个数字。
+		fail(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, errAllQuarantined):
+		// 隔离是人工状态,不会自动恢复;回 429 而不是 5xx,避免调用方把整个渠道当故障熔断。
+		fail(w, http.StatusTooManyRequests, err.Error())
 	case errors.Is(err, errEgressBlocked):
 		failRetry(w, http.StatusServiceUnavailable, err.Error(), egressBlocked())
 	case errors.Is(err, errEgressUnavailable):
