@@ -258,7 +258,7 @@ tr.click{cursor:pointer}
 <!-- ================= 账号 ================= -->
 <div class="view" id="v-accounts">
   <div class="card">
-    <h3>账号 <span class="sp"></span><button class="sm" id="refreshBal">刷新余额</button><button class="sm" id="batchOpen">批量导入</button><button class="primary sm" id="addOpen">+ 添加账号</button></h3>
+    <h3>账号 <span class="sp"></span><button class="sm" id="releaseAll" style="display:none"></button><button class="sm" id="refreshBal">刷新余额</button><button class="sm" id="batchOpen">批量导入</button><button class="primary sm" id="addOpen">+ 添加账号</button></h3>
     <div class="tw">
       <table id="accTable">
         <thead><tr><th>名称</th><th>邮箱</th><th>状态</th><th>token</th><th>套餐余额</th><th>操作</th></tr></thead>
@@ -474,7 +474,7 @@ var LS={get:function(k,d){try{var v=localStorage.getItem(k);return v==null?d:JSO
 var prefs=LS.get('fish_prefs',{});
 function $(id){return document.getElementById(id)}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
-function toast(m){var t=$('toast');t.textContent=m;t.style.opacity=1;clearTimeout(toast.t);toast.t=setTimeout(function(){t.style.opacity=0},2600)}
+function toast(m,ms){var t=$('toast');t.textContent=m;t.style.opacity=1;clearTimeout(toast.t);toast.t=setTimeout(function(){t.style.opacity=0},ms||2600)}
 function fmtNum(n){n=n||0;return n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n)}
 
 // ---------- 主题 / 导航 ----------
@@ -618,7 +618,28 @@ function renderAccounts(){
       '<td>'+statusTag(a)+plan+qTag+egTag+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+imgTag+cool+mc+risk+forceTag+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
       '<td>'+balanceCell(a)+'</td><td style="white-space:nowrap">'+btns+'</td></tr>';
   }).join('');
+  // 隔离号多的时候逐个点「放回」很费事;按钮只在真的有隔离号时出现,避免常态占位。
+  var qn=accounts.filter(function(a){return a.quarantine}).length;
+  var ra=$('releaseAll');
+  if(ra){ra.style.display=qn?'':'none'; ra.textContent='放回全部隔离 ('+qn+')';}
 }
+// 串行发,不并发写 accounts.json;每个号独立成功/失败,一个失败不中断整批。
+$('releaseAll').onclick=function(){
+  var names=accounts.filter(function(a){return a.quarantine}).map(function(a){return a.name});
+  if(!names.length) return;
+  if(!confirm('把 '+names.length+' 个被隔离的号全部放回轮询?\n\n'+names.join('、')+'\n\n它们会重新参与选号;如果当初是因为账号被上游标记才隔离的,放回后可能继续吃 429。')) return;
+  var fail=0, i=0;
+  (function next(){
+    if(i>=names.length){
+      toast((fail?'⚠ ':'✓ ')+'已放回 '+(names.length-fail)+' 个'+(fail?'，'+fail+' 个失败':'')+',重新参与轮询');
+      loadAll();
+      return;
+    }
+    var n=names[i++];
+    apiJSON('/api/accounts/'+encodeURIComponent(n),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({quarantine:false})})
+      .then(function(){}).catch(function(){fail++}).then(next);
+  })();
+};
 function balanceCell(a){
   if(!a.usable) return '<span class="hint">—</span>';
   var b=balances[a.name]; return b===undefined?'<span class="spin"></span>':b;
@@ -666,7 +687,12 @@ function toggleForce(name,on){
 }
 function thawAccount(name){
   apiJSON('/api/accounts/'+encodeURIComponent(name)+'/thaw',{method:'POST'})
-    .then(function(){toast('✓ 已解冻 '+name+':账号与各模型的冷却、生图计数、风控限额、额度标记已清零')})
+    .then(function(d){
+      // 解冻清不到隔离/失效 token/坏出口,这些不提示就会被当成"已经恢复了"。
+      var b=d.still_blocked||[];
+      if(b.length) toast('⚠ '+name+' 的冷却与额度已清零,但仍不参与轮询:'+b.join(';'),7000);
+      else toast('✓ 已解冻 '+name+',现在参与轮询');
+    })
     .catch(function(e){toast('✗ '+e.message)})
     .then(loadAll);
 }

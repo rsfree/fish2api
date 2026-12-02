@@ -1054,6 +1054,9 @@ func handleAccountCooldownClear(w http.ResponseWriter, r *http.Request) {
 
 // handleAccountThaw 手动解冻账号:清冷却、退避档位、当天生图计数、风控日限额与额度用完标记。
 // 号池里任何"被跳过"的状态都该有人工出口,不用重启容器。
+//
+// 返回里带 still_blocked:解冻动不了隔离/token/出口,不写清楚,"已解冻"就会被当成
+// "已经在池子里" —— 线上踩过:三个隔离号点了三次解冻,以为恢复了,实际一个都没进池。
 func handleAccountThaw(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !store.Thaw(name) {
@@ -1061,7 +1064,18 @@ func handleAccountThaw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	logf("账号 %s 已被手动解冻(冷却/生图计数/风控限额/额度用完标记已清零)", name)
-	writeJSON(w, 200, map[string]any{"ok": true, "name": name})
+	v := store.View(name)
+	var blocked []string
+	if q, _ := v["quarantine"].(bool); q {
+		blocked = append(blocked, "处于隔离状态,点「放回」才会进池")
+	}
+	if u, ok := v["usable"].(bool); ok && !u {
+		blocked = append(blocked, "没有可用 token,先登录或更新 token")
+	}
+	if e, ok := v["egress_ok"].(bool); ok && !e {
+		blocked = append(blocked, "绑定的出口不可用,检查出口探针或解绑")
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "name": name, "still_blocked": blocked})
 }
 
 func handleAccountAdd(w http.ResponseWriter, r *http.Request) {
