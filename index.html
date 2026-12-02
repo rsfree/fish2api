@@ -265,6 +265,7 @@ tr.click{cursor:pointer}
         <tbody></tbody>
       </table>
     </div>
+    <div class="pager" id="accPager"></div>
     <p class="hint" id="accHint" style="margin:10px 0 0"></p>
   </div>
   <div class="card" style="margin-top:16px">
@@ -275,6 +276,7 @@ tr.click{cursor:pointer}
         <tbody></tbody>
       </table>
     </div>
+    <div class="pager" id="egPager"></div>
     <p class="hint" style="margin:10px 0 0">代理必须是本机回环上的无认证 shim（Chromium 不支持代理认证）。一个出口只绑一个账号；探针失败时，绑定它的账号会自动退出轮询，不会回落直连。</p>
   </div>
 </div>
@@ -573,11 +575,29 @@ function fmtDur(sec){
 }
 var ST={ok:['可用','t-ok'],no_token:['无 token','t-warn'],login_failed:['登录失败','t-err']};
 function statusTag(a){var s=ST[a.status]||[a.status,'t-warn'];return '<span class="tag '+s[1]+'">'+esc(s[0])+'</span>'}
+// ---------- 列表分页 ----------
+// 账号与出口都是「全量拉到前端再渲染」,所以分页只在前端切,不额外加接口。
+var ACC_PAGE=20, accPage=0, EG_PAGE=20, egPage=0;
+// 切一页,并把越界页码夹回范围内(删号/数据变少后当前页可能超出末尾)。
+function pageSlice(list,page,size){
+  var pages=Math.max(1,Math.ceil(list.length/size));
+  if(page>pages-1) page=pages-1;
+  if(page<0) page=0;
+  return {rows:list.slice(page*size,(page+1)*size),page:page,pages:pages,total:list.length};
+}
+// 分页条:只有一页时返回空串,不占版面。
+function pagerHTML(pg){
+  if(pg.pages<=1) return '';
+  return '<span>第 '+(pg.page+1)+' / '+pg.pages+' 页 · 共 '+pg.total+' 个</span>'+
+    '<button class="sm" data-pg="-1"'+(pg.page>0?'':' disabled')+'>上一页</button>'+
+    '<button class="sm" data-pg="1"'+(pg.page+1<pg.pages?'':' disabled')+'>下一页</button>';
+}
 function renderAccounts(){
   renderDashAcc();
   var tb=$('accTable').tBodies[0];
-  if(!accounts.length){tb.innerHTML='<tr><td colspan=6 class="hint" style="text-align:center;padding:22px">还没有账号,点右上角「+ 添加账号」</td></tr>';return}
-  tb.innerHTML=accounts.map(function(a){
+  if(!accounts.length){tb.innerHTML='<tr><td colspan=6 class="hint" style="text-align:center;padding:22px">还没有账号,点右上角「+ 添加账号」</td></tr>';$('accPager').innerHTML='';return}
+  var pg=pageSlice(accounts,accPage,ACC_PAGE); accPage=pg.page;
+  tb.innerHTML=pg.rows.map(function(a){
     var exp=a.expires_at?'<div class="hint">'+esc(a.expires_at.replace('T',' ').slice(0,16))+'</div>':'';
     var err=a.last_error?'<div class="hint" style="max-width:240px;white-space:normal">'+esc(a.last_error)+'</div>':'';
     var btns='';
@@ -618,11 +638,16 @@ function renderAccounts(){
       '<td>'+statusTag(a)+plan+qTag+egTag+(a.credit_out?' <span class="tag t-warn" title="合成的轮询先跳过它,余额涨回来自动放回">额度用完</span>':'')+imgTag+cool+mc+risk+forceTag+err+'</td><td>'+fmtLeft(a)+exp+'</td>'+
       '<td>'+balanceCell(a)+'</td><td style="white-space:nowrap">'+btns+'</td></tr>';
   }).join('');
+  $('accPager').innerHTML=pagerHTML(pg);
   // 隔离号多的时候逐个点「放回」很费事;按钮只在真的有隔离号时出现,避免常态占位。
   var qn=accounts.filter(function(a){return a.quarantine}).length;
   var ra=$('releaseAll');
   if(ra){ra.style.display=qn?'':'none'; ra.textContent='放回全部隔离 ('+qn+')';}
 }
+$('accPager').onclick=function(e){
+  var b=e.target.closest('[data-pg]'); if(!b) return;
+  accPage+=+b.dataset.pg; renderAccounts();
+};
 // 串行发,不并发写 accounts.json;每个号独立成功/失败,一个失败不中断整批。
 $('releaseAll').onclick=function(){
   var names=accounts.filter(function(a){return a.quarantine}).map(function(a){return a.name});
@@ -1519,15 +1544,21 @@ var egs=[];
 function loadEgress(){return apiJSON('/api/egress').then(function(d){egs=d.egresses||[];renderEgress()}).catch(function(){})}
 function renderEgress(){
   var tb=$('egTable')&&$('egTable').tBodies[0]; if(!tb) return;
-  if(!egs.length){tb.innerHTML='<tr><td class="empty" colspan="7">还没有出口。先在本机起 gost shim，再点「+ 添加出口」</td></tr>';return}
-  tb.innerHTML=egs.map(function(e){
+  if(!egs.length){tb.innerHTML='<tr><td class="empty" colspan="7">还没有出口。先在本机起 gost shim，再点「+ 添加出口」</td></tr>';$('egPager').innerHTML='';return}
+  var pg=pageSlice(egs,egPage,EG_PAGE); egPage=pg.page;
+  tb.innerHTML=pg.rows.map(function(e){
     var st=e.enabled?(e.healthy?'<span class="tag t-ok">正常</span>':'<span class="tag t-err" title="'+esc(e.last_error||'')+'">异常</span>'):'<span class="tag t-dim">已停用</span>';
     var lat=e.latency_ms?'<div class="hint">'+e.latency_ms+' ms</div>':'';
     var used=(e.used_by&&e.used_by.length)?esc(e.used_by.join(', ')):'<span class="hint">空闲</span>';
     return '<tr data-eg="'+esc(e.id)+'"><td><b>'+esc(e.id)+'</b></td><td class="num">'+esc(e.proxy||'')+'</td><td>'+esc(e.exit_ip||'—')+'</td><td>'+esc((e.region||'')+(e.timezone?' · '+e.timezone:''))+'</td><td>'+st+lat+'</td><td>'+used+'</td><td style="white-space:nowrap">'+
       '<button class="sm" data-egact="probe">探针</button> <button class="sm" data-egact="toggle" data-on="'+(e.enabled?'1':'0')+'">'+(e.enabled?'停用':'启用')+'</button> <button class="sm danger" data-egact="del">删除</button></td></tr>';
   }).join('');
+  $('egPager').innerHTML=pagerHTML(pg);
 }
+$('egPager').onclick=function(e){
+  var b=e.target.closest('[data-pg]'); if(!b) return;
+  egPage+=+b.dataset.pg; renderEgress();
+};
 if($('egRefresh'))$('egRefresh').onclick=function(){loadEgress();toast('已刷新出口')};
 if($('egAdd'))$('egAdd').onclick=function(){
   var id=prompt('出口 ID（例 us-ca-01）'); if(!id) return;
