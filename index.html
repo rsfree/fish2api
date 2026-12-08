@@ -126,6 +126,10 @@ code{background:var(--dim-bg);padding:1px 5px;border-radius:4px;font-size:12.5px
 .num{font-variant-numeric:tabular-nums;white-space:nowrap}
 .ell{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 td.fill{width:100%;max-width:0;min-width:140px}td.fill .ell{max-width:none} /* 这一列吃掉剩余宽度,放不下就省略 */
+/* IP 出入口:入站一行、出站一行;等宽字体方便比对 IP 和出口编号 */
+.ipcell{white-space:nowrap;font-variant-numeric:tabular-nums}
+.ipcell .ell{max-width:166px}
+.ipcell .ipaddr{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
 tr.click{cursor:pointer}
 .pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:12px;font-size:12.5px;color:var(--sub)}
 .empty{text-align:center;color:var(--sub);padding:26px 0!important}
@@ -1135,18 +1139,38 @@ function tipHide(){$('tip').style.display='none'}
 
 // ---------- 请求记录 ----------
 var EP={web:'网页',openai:'OpenAI',api:'官方 API',media:'图像视频'}, reqs={};
+// ipHops 入站转发链有几跳:多跳时只显示第一跳会丢掉真实链路,表格里标一下。
+function ipHops(r){return r.ip_chain?r.ip_chain.split(',').length:0}
+// egressText 这次请求的出站方向:命中缓存 = 根本没出站,不能记成"直连";
+// 绑了出口但还没探到 IP 也要如实写,别让一个空值看起来像没走代理。
+function egressText(r){
+  if(r.cache) return '未出站（缓存）';
+  if(!r.egress) return '直连';
+  return r.egress+(r.exit_ip?' · '+r.exit_ip:' · IP 未探到');
+}
+function ipTip(r){
+  var a=[];
+  if(r.ip) a.push('入站 '+r.ip+(r.ip_src==='xff'?'（XFF 第一跳）':r.ip_src==='remote'?'（TCP 对端）':''));
+  if(ipHops(r)>1) a.push('转发链 '+r.ip_chain);
+  a.push('出站 '+egressText(r));
+  if(r.egress_proxy) a.push('代理 '+r.egress_proxy);
+  if(r.exit_checked) a.push('出口 IP 探测于 '+fmtTime(r.exit_checked));
+  return a.join(' · ');
+}
 // reqTable 仪表盘「最近请求」(compact)和「请求记录」明细共用;点一行看详情,▶ 回放缓存里还在的音频
 function reqTable(items,compact){
   if(!items||!items.length) return '<tbody><tr><td class="empty">'+(compact?'今天还没有请求':'没有符合条件的请求')+'</td></tr></tbody>';
-  return '<thead><tr><th>时间</th><th>调用方</th><th>账号</th><th>模型 · 声音</th><th>内容</th><th>结果</th><th>耗时</th>'+(compact?'':'<th></th>')+'</tr></thead><tbody>'+items.map(function(r){
+  return '<thead><tr><th>时间</th><th>调用方</th>'+(compact?'':'<th>IP 出入口</th>')+'<th>账号</th><th>模型 · 声音</th><th>内容</th><th>结果</th>'+(compact?'<th>耗时</th>':'')+'</tr></thead><tbody>'+items.map(function(r){
     reqs[r.id]=r;
-    return '<tr class="click" data-req="'+r.id+'"><td class="num">'+fmtTime(r.t)+'</td>'+
+    // 明细视图把耗时收到时间格里:多一列 IP 出入口后,窄屏再挤一列会把「结果」顶出可视区
+    return '<tr class="click" data-req="'+r.id+'"><td class="num">'+fmtTime(r.t)+(compact?'':'<div class="hint">'+fmtMs(r.ms)+'</div>')+'</td>'+
       '<td style="white-space:nowrap">'+esc(r.key||'未带 key')+' <span class="tag t-dim">'+esc(EP[r.ep]||r.ep)+'</span>'+(r.kind?' <span class="tag t-kind">'+esc(r.kind)+'</span>':'')+'</td>'+
-      '<td style="white-space:nowrap">'+esc(r.account||'—')+(r.egress?' <span class="tag t-dim" title="出口 '+esc(r.egress)+(r.exit_ip?' · 出站 IP '+esc(r.exit_ip):'')+(r.identity?'；身份 '+esc(r.identity):'')+'">'+esc(r.egress)+'</span>':'')+'</td>'+
+      (compact?'':'<td class="ipcell" title="'+esc(ipTip(r))+'"><div class="ell ipaddr">'+esc(r.ip||'—')+(ipHops(r)>1?' <span class="hint">'+ipHops(r)+' 跳</span>':'')+'</div><div class="ell hint">→ '+esc(egressText(r))+'</div></td>')+
+      '<td style="white-space:nowrap" title="'+esc(r.identity?'身份 '+r.identity:'')+'">'+esc(r.account||'—')+'</td>'+
       '<td><div class="ell">'+esc(r.model||'')+(r.ep==='media'?'':' · '+esc(voiceName(r.voice)))+'</div></td>'+
       '<td class="fill"><div class="ell">'+(r.text?esc(r.text):'<span class="hint">'+r.chars+' 字</span>')+'</div></td>'+
-      '<td style="white-space:nowrap">'+(r.status<400?'<span class="tag t-ok">成功</span>':'<span class="tag t-err" title="'+esc(r.err)+'">失败 '+r.status+'</span>')+(r.cache?' <span class="tag t-dim">缓存</span>':'')+'</td>'+
-      '<td class="num">'+fmtMs(r.ms)+'</td>'+(compact?'':'<td>'+(r.play?'<button class="sm" data-play-req="'+r.id+'" title="回放">▶</button>':'')+'</td>')+'</tr>';
+      '<td style="white-space:nowrap">'+(r.status<400?'<span class="tag t-ok">成功</span>':'<span class="tag t-err" title="'+esc(r.err)+'">失败 '+r.status+'</span>')+(r.cache?' <span class="tag t-dim">缓存</span>':'')+(compact?'':' '+(r.play?'<button class="sm" data-play-req="'+r.id+'" title="回放">▶</button>':''))+'</td>'+
+      (compact?'<td class="num">'+fmtMs(r.ms)+'</td>':'')+'</tr>';
   }).join('')+'</tbody>';
 }
 document.addEventListener('click',function(e){
@@ -1166,11 +1190,15 @@ function playReq(btn){
 }
 function openReq(id){
   var r=reqs[id]; if(!r) return;
-  var vn=voiceName(r.voice), rows=[
+  var vn=voiceName(r.voice), out=egressText(r), outMore=[];
+  if(r.exit_ip&&r.exit_checked) outMore.push('IP 探测于 '+fmtTime(r.exit_checked));
+  if(r.egress_proxy) outMore.push('代理 '+r.egress_proxy);
+  var rows=[
     ['时间',new Date(r.t).toLocaleString()],['调用方',(r.key||'未带 key')+' · '+(EP[r.ep]||r.ep)],
     ['类型',r.kind||'—'],
-    ['入站 IP',r.ip||'—(没拿到来源地址)'],
-    ['出站',(r.egress||'直连')+(r.exit_ip?' · '+r.exit_ip:'')+(r.egress&&!r.exit_ip?' · IP 未知(出口还没探过)':'')],
+    ['入站 IP',(r.ip||'—(没拿到来源地址)')+(r.ip_src==='xff'?'（XFF 第一跳）':r.ip_src==='remote'?'（TCP 对端）':'')],
+    ['转发链',ipHops(r)>1?r.ip_chain:'—'],
+    ['出站',out+(outMore.length?' · '+outMore.join(' · '):'')],
     ['身份',r.identity||'—'],
     ['账号',r.account||'—(命中缓存或官方 API,没用账号)'],
     ['模型',r.model||'—'],

@@ -203,11 +203,17 @@ type reqRecord struct {
 	Ms      int64  `json:"ms"`
 	Bytes   int    `json:"bytes"`
 	Cache   bool   `json:"cache,omitempty"`
-	IP      string `json:"ip,omitempty"` // 入站:调用方地址(X-Forwarded-For 第一跳)
+	// 入站:调用方地址。ip 是第一跳;ip_src 说明这个值从哪来(xff/remote),
+	// ip_chain 留完整转发链——多跳反代时只有第一跳不够定位,而被伪造的 XFF 也只能靠原文识别。
+	IP      string `json:"ip,omitempty"`
+	IPSrc   string `json:"ip_src,omitempty"`
+	IPChain string `json:"ip_chain,omitempty"`
 	// 出口与身份的归因：出问题时能分清是某个 IP 被限、某个身份被标记，还是账号本身。
-	Egress   string `json:"egress,omitempty"`  // 出站:出口 ID
-	ExitIP   string `json:"exit_ip,omitempty"` // 出站:该出口的公网 IP(探针结果;空 = 未绑出口/还没探过)
-	Identity string `json:"identity,omitempty"`
+	Egress      string `json:"egress,omitempty"`       // 出站:出口 ID
+	EgressProxy string `json:"egress_proxy,omitempty"` // 出站:代理地址(脱敏,定位到具体线路)
+	ExitIP      string `json:"exit_ip,omitempty"`      // 出站:该出口的公网 IP(探针结果;空 = 未绑出口/还没探过)
+	ExitChecked int64  `json:"exit_checked,omitempty"` // 出站:上面那个 IP 的探测时间(unix 毫秒),用来判断是否过期
+	Identity    string `json:"identity,omitempty"`
 
 	cacheKey string // 结果缓存的键:缓存里还在就能在面板回放(只在内存里,重启后缓存本来也没了)
 }
@@ -253,12 +259,13 @@ func logged(ep string, h http.HandlerFunc) http.HandlerFunc {
 		text := cmp.Or(in.Text, in.Input, in.Prompt)
 		key, _ := r.Context().Value(callerCtx{}).(string)
 		rec := &reqRecord{
-			T: time.Now().UnixMilli(), Key: key, Ep: ep, IP: clientIP(r), Chars: utf8.RuneCountInString(text),
+			T: time.Now().UnixMilli(), Key: key, Ep: ep, Chars: utf8.RuneCountInString(text),
 			Kind:   requestKind(ep, in.Model, in.Mode, in.Variant, hasImageField(in.Image), in.AudioURL),
 			Model:  cmp.Or(in.Backend, in.Model, defaultModel[ep]),
 			Voice:  cmp.Or(in.Voice, voiceText(in.VoiceID)),
 			Format: cmp.Or(in.Format, in.ResponseFormat),
 		}
+		rec.IP, rec.IPSrc, rec.IPChain = clientIPInfo(r)
 		if os.Getenv("REQUEST_LOG_TEXT") != "0" {
 			rec.Text = cut(text, 200)
 		}
@@ -329,24 +336,32 @@ func hasImageField(raw json.RawMessage) bool {
 
 // logRequest 每次请求一行运行日志:类型 · 入口 · 结果 · 入站/出站 IP · 账号/调用方/模型。
 // 排障时凭这一行就能定位"谁从哪个 IP 进来、经由哪个出口出去、打到哪个模型"。
+// 多跳反代时入站后面标 (xff N 跳),单跳保持老格式,免得既有 grep 脚本失效;
+// 命中缓存 / 未绑出口 / 绑了出口但还没探到 IP 分别写清楚——这三种都不是"直连"。
 // REQUEST_LOG_LINE=0 可关(高频部署不想让访问日志淹没登录/冷却这些日志时)。
 func logRequest(rec *reqRecord) {
 	if os.Getenv("REQUEST_LOG_LINE") == "0" {
 		return
 	}
+	in := cmp.Or(rec.IP, "-")
+	if n := xffHops(rec.IPChain); n > 1 && rec.IP != "" {
+		in += fmt.Sprintf("(xff %d 跳)", n)
+	}
 	out := "直连"
-	if rec.Egress != "" {
-		out = rec.Egress
-		if rec.ExitIP != "" {
-			out += "(" + rec.ExitIP + ")"
-		}
+	switch {
+	case rec.Cache:
+		out = "未出站(缓存)"
+	case rec.Egress != "" && rec.ExitIP != "":
+		out = rec.Egress + "(" + rec.ExitIP + ")"
+	case rec.Egress != "":
+		out = rec.Egress + "(IP 未探到)"
 	}
 	status := strconv.Itoa(rec.Status)
 	if rec.Status >= 400 {
 		status = "失败 " + status
 	}
 	line := fmt.Sprintf("[%s] %s %s %dms 入站=%s 出站=%s 账号=%s 调用方=%s 模型=%s",
-		rec.Kind, rec.Ep, status, rec.Ms, cmp.Or(rec.IP, "-"), out,
+		rec.Kind, rec.Ep, status, rec.Ms, in, out,
 		cmp.Or(rec.Account, "-"), cmp.Or(rec.Key, "-"), cmp.Or(rec.Model, "-"))
 	if rec.Err != "" {
 		line += " 错误=" + rec.Err
@@ -412,13 +427,24 @@ func cut(s string, n int) string {
 	return string([]rune(s)[:n]) + "…"
 }
 
-// clientIP 调用方地址:经反代时取 X-Forwarded-For 的第一个。
-func clientIP(r *http.Request) string {
-	if f := r.Header.Get("X-Forwarded-For"); f != "" {
-		return strings.TrimSpace(strings.Split(f, ",")[0])
+// clientIPInfo 拆出入站地址的「值 / 来源 / 完整转发链」。
+// XFF 第一跳是调用方,后面的跳是各级反代;多跳时把原文整段留下:
+// 排查"到底是谁打进来"以及"XFF 是不是伪造的"都得看整条链。
+func clientIPInfo(r *http.Request) (ip, src, chain string) {
+	if f := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); f != "" {
+		parts := strings.Split(f, ",")
+		return strings.TrimSpace(parts[0]), "xff", cut(f, 200)
 	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	return host
+	return host, "remote", ""
+}
+
+// xffHops 转发链有几跳;链里为空返回 0。
+func xffHops(chain string) int {
+	if strings.TrimSpace(chain) == "" {
+		return 0
+	}
+	return strings.Count(chain, ",") + 1
 }
 
 // requestLog 内存里留最近 REQUEST_LOG_MAX 条(默认 5000,0 = 不再记),同时一行一条追加进 requests.jsonl;
@@ -563,7 +589,7 @@ func handleRequestLog(w http.ResponseWriter, r *http.Request) {
 		keys[rec.Key], accs[rec.Account] = true, true
 		if q.Has("key") && rec.Key != q.Get("key") || q.Has("account") && rec.Account != q.Get("account") ||
 			status == "ok" && rec.Status >= 400 || status == "fail" && rec.Status < 400 || status == "cache" && !rec.Cache ||
-			kw != "" && !strings.Contains(strings.ToLower(strings.Join([]string{rec.Text, rec.Voice, rec.Err, rec.Model, rec.Kind, rec.IP, rec.Egress, rec.ExitIP}, "\n")), kw) {
+			kw != "" && !strings.Contains(strings.ToLower(strings.Join([]string{rec.Text, rec.Voice, rec.Err, rec.Model, rec.Kind, rec.IP, rec.IPChain, rec.Egress, rec.EgressProxy, rec.ExitIP}, "\n")), kw) {
 			continue
 		}
 		total.add(rec)

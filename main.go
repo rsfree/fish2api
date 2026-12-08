@@ -379,7 +379,14 @@ func resolveCred(r *http.Request, spend, image bool, key string) (*WebCred, erro
 			rec.Account = cred.Account.Name
 		}
 		rec.Egress = cred.EgressID
-		rec.ExitIP = exitIPOf(cred)
+		if eg := egressSnapshot(cred); eg != nil {
+			rec.Egress = eg.ID
+			rec.ExitIP = eg.ExitIP
+			rec.EgressProxy = eg.Proxy
+			if eg.LastCheck > 0 {
+				rec.ExitChecked = int64(eg.LastCheck * 1000)
+			}
+		}
 		rec.Identity = identityDigest(identityOf(cred))
 		return cred, nil
 	}

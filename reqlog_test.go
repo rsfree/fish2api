@@ -76,10 +76,10 @@ func TestLoggedRecordsKindAndInOutIP(t *testing.T) {
 	store.Accounts = []*Account{{Name: "a", Token: "tok", Status: "ok", EgressID: "eg1", Plan: "plus"}}
 	t.Cleanup(func() { store = oldStore })
 
-	// 出口:固定公网 IP
+	// 出口:固定公网 IP(带探测时间,记录里要能看出这条 IP 何时验过)
 	egresses.mu.Lock()
 	oldItems := egresses.Items
-	egresses.Items = []*Egress{{ID: "eg1", Proxy: "http://127.0.0.1:28080", ExitIP: "203.0.113.7", Enabled: true, Healthy: true}}
+	egresses.Items = []*Egress{{ID: "eg1", Proxy: "http://user:pass@127.0.0.1:28080", ExitIP: "203.0.113.7", LastCheck: 1730000000, Enabled: true, Healthy: true}}
 	egresses.mu.Unlock()
 	t.Cleanup(func() {
 		egresses.mu.Lock()
@@ -131,11 +131,72 @@ func TestLoggedRecordsKindAndInOutIP(t *testing.T) {
 	if rec.Egress != "eg1" || rec.ExitIP != "203.0.113.7" {
 		t.Fatalf("出站应记出口与公网 IP,得到 egress=%q exit_ip=%q", rec.Egress, rec.ExitIP)
 	}
+	// 出口线路与探测时间一起落库:只记一个 IP,过两天就分不清它是不是探针当年的值。
+	if rec.EgressProxy != "http://redacted@127.0.0.1:28080" {
+		t.Fatalf("出口代理地址应脱敏后记录,得到 %q", rec.EgressProxy)
+	}
+	if rec.ExitChecked != 1730000000000 {
+		t.Fatalf("出口 IP 探测时间应为毫秒时间戳,得到 %d", rec.ExitChecked)
+	}
+	if rec.IPSrc != "remote" {
+		t.Fatalf("没有 XFF 时来源应记 remote,得到 %q", rec.IPSrc)
+	}
 
 	line := logBuf.String()
 	for _, want := range []string{"[图生图]", "入站=198.51.100.23", "出站=eg1(203.0.113.7)", "账号=a"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("运行日志应包含 %q,实际: %s", want, line)
+		}
+	}
+}
+
+// 经反代进来:XFF 第一跳是调用方,整条链留在 ip_chain;多跳时日志要标出来。
+func TestLoggedIPChainAcrossProxy(t *testing.T) {
+	var got *reqRecord
+	h := logged("web", func(w http.ResponseWriter, r *http.Request) {
+		got = recOf(r)
+		w.WriteHeader(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/web/tts", strings.NewReader(`{"text":"hi"}`))
+	req.RemoteAddr = "10.0.0.2:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.23, 10.0.0.2, 172.16.0.9")
+	h(httptest.NewRecorder(), req)
+
+	if got == nil {
+		t.Fatal("中间件没把记录放进 context")
+	}
+	if got.IP != "198.51.100.23" || got.IPSrc != "xff" {
+		t.Fatalf("入站应取 XFF 第一跳并标明来源,得到 ip=%q src=%q", got.IP, got.IPSrc)
+	}
+	if got.IPChain != "198.51.100.23, 10.0.0.2, 172.16.0.9" {
+		t.Fatalf("完整转发链应原样保留,得到 %q", got.IPChain)
+	}
+
+	var buf bytes.Buffer
+	oldOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+	logRequest(got)
+	if out := buf.String(); !strings.Contains(out, "入站=198.51.100.23(xff 3 跳)") {
+		t.Fatalf("多跳应在日志里标出跳数,实际: %s", out)
+	}
+}
+
+// 三种「没走代理」的原因必须能分开:命中缓存根本没出站、没绑出口是直连、绑了出口但还没探到 IP。
+func TestLogRequestDistinguishesNoEgressCases(t *testing.T) {
+	var buf bytes.Buffer
+	oldOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	logRequest(&reqRecord{Kind: "语音合成", Ep: "web", Status: 200, Cache: true, Egress: "eg1", ExitIP: "203.0.113.7"})
+	logRequest(&reqRecord{Kind: "文生图", Ep: "media", Status: 200, Egress: "eg1"})
+	logRequest(&reqRecord{Kind: "文生图", Ep: "media", Status: 200})
+
+	out := buf.String()
+	for _, want := range []string{"出站=未出站(缓存)", "出站=eg1(IP 未探到)", "出站=直连"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("日志应包含 %q,实际: %s", want, out)
 		}
 	}
 }

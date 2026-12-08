@@ -59,7 +59,8 @@ func redactProxy(raw string) string {
 		return "<invalid>"
 	}
 	if u.User != nil {
-		u.User = url.UserPassword("***", "***")
+		// 用固定词而不是 ***:url 会把 * 编码成 %2A,面板上显示成 http://%2A%2A%2A@… 没法看。
+		u.User = url.User("redacted")
 	}
 	return u.String()
 }
@@ -318,23 +319,25 @@ func (s *EgressStore) forCred(cred *WebCred) (*Egress, *http.Client, error) {
 
 var errEgressUnavailable = errors.New("账号绑定的出口不可用")
 
-// exitIPOf 这次请求出站用的公网 IP(出口绑定 + 最近一次探针结果)。
-// 未绑定出口返回空 = 直连:日志里要能分清"从我们自己的 IP 出去"还是"从某个代理出口出去"。
-func exitIPOf(cred *WebCred) string {
+// egressSnapshot 这次请求实际要走的出口(cred 绑定优先,其次账号绑定)的副本;
+// 未绑定返回 nil = 直连。get 已经复制过,这里再脱敏一次,请求记录不会漏出口令。
+func egressSnapshot(cred *WebCred) *Egress {
 	if cred == nil {
-		return ""
+		return nil
 	}
 	id := cred.EgressID
 	if id == "" && cred.Account != nil {
 		id = cred.Account.EgressID
 	}
 	if id == "" {
-		return ""
+		return nil
 	}
-	if e := egresses.Get(id); e != nil {
-		return e.ExitIP
+	e := egresses.Get(id)
+	if e == nil {
+		return nil
 	}
-	return ""
+	cp := e.safe()
+	return &cp
 }
 
 // 单独抽出来给测试替换成 http 的假探针；生产恒为 ipify。
