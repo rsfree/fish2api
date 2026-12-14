@@ -152,7 +152,8 @@ type modelCool struct {
 // ttsBackends 网页 /task 认的合成 backend(见 handleModels)。新增模型记得补这里。
 // 目的不是校验(上游会自己拒),而是给冷却键一个封闭的键空间:客户端随手传的
 // backend 名不能让冷却表长出无数条目。
-var ttsBackends = map[string]bool{"drama-3": true, "s2.1-pro": true, "s2-pro": true, "s1": true}
+// 2026-12-15 上游新增 s3-pro(网页 UI 标"最新");speech-1.5/1.6 虽也接受,但 UI 不展示,先不纳入。
+var ttsBackends = map[string]bool{"drama-3": true, "s2.1-pro": true, "s2-pro": true, "s1": true, "s3-pro": true}
 
 // ttsCoolKey 合成按 backend(真实模型)分档:账号在 drama-3 上被限流,
 // s2.1-pro 仍可单独试一次,不像账号级冷却那样一刀切。
@@ -530,6 +531,19 @@ func (a *Account) imageLimit() int {
 		return memberImageDailyLimit()
 	}
 	return imageDailyLimit()
+}
+
+// paidPlan 是否是付费套餐(plus/pro/max)。面板手动指定的 PlanOverride 优先于上游识别结果。
+// 生图选号时用来把会员号排在免费号前面:免费号 entitlements 虽标着 3 张/天,
+// 但 2026-12-15 实测两个 free 号都被上游 429 RISK_DAILY_LIMIT(complete_payment) 拦在
+// generate,先挑会员号能少一轮必然失败的下单。
+func (a *Account) paidPlan() bool {
+	plan := cmp.Or(a.PlanOverride, a.Plan)
+	switch plan {
+	case "plus", "pro", "max":
+		return true
+	}
+	return false
 }
 
 // dayKey 生图计数的"今天"。固定 UTC,不用容器本地时区。
@@ -1084,6 +1098,23 @@ func (s *AccountStore) pick(affinity, name string, spend, image bool, key string
 		return nil, &poolEmptyError{kind: kind, causes: causes}
 	}
 
+	// 生图优先用会员号(plus/pro/max):免费号的 entitlements 虽然写着 3 张/天,
+	// 但 2026-12-15 实测两个 free 号都被上游 RISK_DAILY_LIMIT(complete_payment) 拦在
+	// generate 阶段。池里只要有可用会员号就先选会员号;没有会员号时才退回免费号
+	// (此时上游多半仍会拒,但错误语义由 media.go 照实透传/挡当天)。
+	// ForceImage 的号是明确要求"只管生图、被拒也每次试"的,不参与这个收窄。
+	if image && len(pool) > 1 {
+		paid := make([]*Account, 0, len(pool))
+		for _, x := range pool {
+			if x.ForceImage || x.paidPlan() {
+				paid = append(paid, x)
+			}
+		}
+		if len(paid) > 0 {
+			pool = paid
+		}
+	}
+
 	// 账号粘性:同一个调用方沿用上次的号,避免"每请求换号"这种非真人模式。
 	// TTL 是绝对的(命中不续期),到点就重新轮询,免得多账号里只有一个长期干活。
 	if affinity != "" {
@@ -1161,7 +1192,7 @@ func (s *AccountStore) view(a *Account) map[string]any {
 		"image_left": a.imageLeft(), "image_limit": a.imageLimit(), // image_limit=0 表示不限(会员)
 		"plan": a.Plan, "plan_override": a.PlanOverride,
 		"force_image":           a.ForceImage,
-		"weight":                max(1, a.Weight), // 面板/接口统一看到有效权重,0 也显示 1
+		"weight":                max(1, a.Weight),                                   // 面板/接口统一看到有效权重,0 也显示 1
 		"cooldown_seconds":      max(0, int(time.Until(a.cooldownUntil).Seconds())), // 账号级:所有能力一起停
 		"model_cooldowns":       a.modelCoolViews(now),                              // 按模型/能力隔离的冷却
 		"image_blocked_seconds": max(0, int(time.Until(a.ImageBlockedUntil).Seconds())),

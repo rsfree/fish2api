@@ -226,7 +226,7 @@ curl -X POST https://tts.example.com/api/web/tts \
 | --- | --- | --- |
 | `text` | 必填 | 要念的文字，可以带网页同款标签（见下）。 |
 | `voice_id` | 账号默认声音 | Fish 的 32 位声音 ID；给数组 = 多人对话。不填时用账号默认声音，这种请求不缓存。 |
-| `backend` | `drama-3` | 模型：`drama-3`（网页默认，擅长表演）、`s2.1-pro`、`s2-pro`、`s1`。 |
+| `backend` | `drama-3` | 模型：`s3-pro`（最新推荐）、`drama-3`（网页默认，擅长表演）、`s2.1-pro`、`s2-pro`、`s1`。 |
 | `format` | `mp3` | `mp3`、`wav`、`opus`、`pcm`。 |
 | `prosody` | `speed 1.0`、`pitch 1.0`、`volume 0`、`normalize_loudness true` | 语速、音调、音量（dB）、响度均衡；给几个改几个，其余用默认。 |
 | `latency` | 不传 | 延迟模式，原样交给 Fish（官方取值 `normal`、`balanced`、`low`）。 |
@@ -239,7 +239,7 @@ curl -X POST https://tts.example.com/api/web/tts \
 
 **文字标签**：文字原样交给 Fish，网页上能用的写法这里都能用，比如 `[停顿]`、`[笑着说]`、`[叹气]`、`[语气加重]`、`<whisper>悄悄话</whisper>`、`<strong>重读</strong>`；S2 系列模型也认句首用方括号写的英文语气描述。
 
-**计费**：上游按本次生成内容的 UTF-8 字节扣套餐 credits，1 字节 = 1 credit —— 1 个汉字 3 credits、1 个英文字符 1 credit；四个网页模型（`drama-3`、`s2.1-pro`、`s2-pro`、`s1`）同价（2026-12-01 实测：100 汉字扣 300、500 英文字符扣 500）。面板「语音合成」页会按当前文本实时预估，命中结果缓存不计费；控制标签可能不计入实际扣费，以账号余额变化为准。`GET /api/models` 里的 `credits_per_byte` 是同一口径。
+**计费**：上游按本次生成内容的 UTF-8 字节扣套餐 credits，1 字节 = 1 credit —— 1 个汉字 3 credits、1 个英文字符 1 credit；网页模型（`s3-pro`、`drama-3`、`s2.1-pro`、`s2-pro`、`s1`）同价（2026-12-01 实测网页四模型 100 汉字扣 300、500 英文字符扣 500；2026-12-15 实测 `s3-pro` 同价、free 号可用，扣费有数秒延迟）。面板「语音合成」页会按当前文本实时预估，命中结果缓存不计费；控制标签可能不计入实际扣费，以账号余额变化为准。`GET /api/models` 里的 `credits_per_byte` 是同一口径。
 
 **声音从哪找**：`GET /api/voices?title=名字&language=zh&page_size=20` 搜公开声音库（参数原样转给 Fish 的 `/model`），返回里的 `_id` 就是 `voice_id`；面板「语音合成」页能直接搜和试听。
 
@@ -373,6 +373,8 @@ POST /api/tts
 ```
 
 用 Fish 官方 API key：请求头 `X-Fish-Key`，或设置里的 `FISH_API_KEY`。字段：`text`（必填）、`voice_id`、`model`（默认 `s2.1-pro`）、`format`（`mp3`）、`prosody`（`speed`、`volume`）、`temperature`（`0.7`）、`top_p`（`0.7`）、`normalize`（`true`）、`latency`（`normal`）、`chunk_length`（`300`）、`mp3_bitrate`（`128`）、`sample_rate`、`language`、`features`、`extra`。
+
+**免费通道（无需 API key）**：`model` 填 `s3-pro-free` 或 `s2.1-pro-free`、且请求没带 `X-Fish-Key` / 没配 `FISH_API_KEY` 时，直接用账号库里的网页 token 调官方 `POST /v1/tts`（2026-12-15 实测：免费档 200 且不扣 API 积分、也不扣套餐 credits）。成功响应头 `X-Fish-Channel: api-free`；如果上游不再接受网页 token 或免费档失效，自动回退到网页 `/task` 的同名 backend（`s3-pro` / `s2.1-pro`，正常扣套餐 credits），响应头 `X-Fish-Channel: web-task-fallback`。仍可用 `X-Account` / `?account=` 指定账号。这是未文档化行为的兼容通道，上游可能随时调整。
 
 ## 图像 / 视频
 
@@ -512,7 +514,7 @@ POST /api/web/media
 | 类型 | OpenAI |
 | 地址 | 本服务的地址，如 `https://tts.example.com` |
 | 密钥 | 面板「API Keys」里发的一把使用者 key |
-| 模型 | 点「获取模型」自动填：语音 `drama-3`、`s2.1-pro`、`s2-pro`、`s1`、`tts-1`、`tts-1-hd`，图像 `fish-…` |
+| 模型 | 点「获取模型」自动填：语音 `s3-pro`、`drama-3`、`s2.1-pro`、`s2-pro`、`s1`、`tts-1`、`tts-1-hd`，图像 `fish-…` |
 | 价格 | 给这些模型设价格，或放进倍率为 0 的分组自己用；没有价格的模型 new-api 会拒绝（开了自用模式除外） |
 
 new-api 转发时会把请求拆开重拼，它不认识的字段都会丢掉，「透传请求体」开关对语音接口也不起作用。所以：

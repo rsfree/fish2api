@@ -129,7 +129,7 @@ func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Expose-Headers", "X-Task-Id, X-Cache, X-Clone-Voice-Id")
+		h.Set("Access-Control-Expose-Headers", "X-Task-Id, X-Cache, X-Clone-Voice-Id, X-Fish-Channel, X-Fish-Trace-Id")
 		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", cmp.Or(r.Header.Get("Access-Control-Request-Headers"), "Authorization, Content-Type"))
@@ -349,6 +349,12 @@ func resolveWebCredFor(r *http.Request, key string) (*WebCred, error) {
 	return resolveCred(r, true, false, key)
 }
 
+// resolveWebCredForFree 官方免费档(/v1/tts + -free 模型)直连:不花订阅 credits,
+// 所以挑号时不因套餐余额用完(CreditOut)跳过账号(余额 0 也能调免费档)。
+func resolveWebCredForFree(r *http.Request, key string) (*WebCred, error) {
+	return resolveCred(r, false, false, key)
+}
+
 // resolveWebCredImage 给生图/生视频用:除了跳过额度用完的号,还要跳过「今天 3 张已用完」
 // 以及「这个模型正在冷却」的号。
 func resolveWebCredImage(r *http.Request, key string) (*WebCred, error) {
@@ -490,14 +496,17 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func handleModels(w http.ResponseWriter, r *http.Request) {
 	// credits_per_byte:网页合成扣套餐 credits 的口径,按输入文本的 UTF-8 字节计,1 字节 = 1 credit。
-	// 2026-12-01 实测:100 汉字 = 300、100 英文字符 = 100、500 英文字符 = 500,四个网页模型同价。
-	// 上游调价时,这里和面板「语音合成」页的预估一起改。s2.1-pro-free 只走官方 API,不吃套餐额度。
+	// 2026-12-15 实测:七个网页 backend(drama-3 / s3-pro / s2.1-pro / s2-pro / s1 / 隐藏的 speech-1.5 / speech-1.6)
+	// 全部同价 1 credit/字节。上游调价时,这里和面板「语音合成」页的预估一起改。
+	// -free 档走官方 /v1/tts,用账号网页 token 直连,不扣套餐额度(见 serveAPIFreeTTS)。
 	writeJSON(w, 200, map[string]any{"models": []map[string]any{
+		{"id": "s3-pro", "name": "Fish Audio S3 Pro", "note": "最新推荐模型,68 语言", "credits_per_byte": 1},
 		{"id": "drama-3", "name": "Fish Audio Drama 3", "note": "网页默认,擅长表演/多说话人", "credits_per_byte": 1},
-		{"id": "s2.1-pro", "name": "S2.1 Pro", "note": "官方默认旗舰", "credits_per_byte": 1},
+		{"id": "s2.1-pro", "name": "S2.1 Pro", "note": "上一代旗舰", "credits_per_byte": 1},
 		{"id": "s2-pro", "name": "S2 Pro", "note": "支持多说话人 model_id 数组", "credits_per_byte": 1},
-		{"id": "s2.1-pro-free", "name": "S2.1 Pro Free", "note": "免费档(仅 API 模式)"},
-		{"id": "s1", "name": "S1", "note": "旧模型", "credits_per_byte": 1},
+		{"id": "s2.1-pro-free", "name": "S2.1 Pro Free", "note": "官方 API 免费档(账号网页 token 直连,不扣套餐)"},
+		{"id": "s3-pro-free", "name": "S3 Pro Free", "note": "官方 API 免费档(账号网页 token 直连,不扣套餐)"},
+		{"id": "s1", "name": "S1", "note": "旧模型(2026-12-31 退役)", "credits_per_byte": 1},
 	}})
 }
 
@@ -541,11 +550,6 @@ type apiTTSRequest struct {
 }
 
 func handleAPIKeyTTS(w http.ResponseWriter, r *http.Request) {
-	headers := apiKeyHeaders(r)
-	if headers == nil {
-		fail(w, 401, "缺少 API key:设置环境变量 FISH_API_KEY 或请求头 X-Fish-Key(https://fish.audio/app/api-keys/ 创建)")
-		return
-	}
 	in := apiTTSRequest{ // 默认值;prosody 按键合并,缺的键用默认
 		Model: "s2.1-pro", Format: "mp3", Prosody: map[string]any{"speed": 1.0, "volume": 0.0},
 		Temperature: 0.7, TopP: 0.7, Normalize: true, Mp3Bitrate: 128, Latency: "normal", ChunkLength: 300,
@@ -563,6 +567,54 @@ func handleAPIKeyTTS(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "text 不能为空")
 		return
 	}
+	headers := apiKeyHeaders(r)
+	model := cleanAPIModel(in.Model)
+	if headers == nil {
+		if backend, free := freeAPIModels[model]; free {
+			in.Model = model
+			serveAPIFreeTTS(w, r, &in, backend)
+			return
+		}
+		fail(w, 401, "缺少 API key:设置环境变量 FISH_API_KEY 或请求头 X-Fish-Key(https://fish.audio/app/api-keys/ 创建);或把 model 设为 s3-pro-free / s2.1-pro-free 走账号网页 token 的免费通道")
+		return
+	}
+	payload, err := apiTTSBody(&in)
+	if err != nil {
+		fail(w, 502, "构造上游请求失败: "+err.Error())
+		return
+	}
+	headers["Content-Type"] = "application/json"
+	headers["model"] = in.Model
+	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
+	defer cancel()
+	resp, err := upRequest(ctx, nil, "POST", "/v1/tts", headers, payload)
+	if err != nil {
+		fail(w, 502, "上游请求失败: "+err.Error())
+		return
+	}
+	streamBack(w, resp, mimeOf(in.Format))
+}
+
+// freeAPIModels 官方 /v1/tts 的 $0 免费档。2026-12-15 实测:账号的网页登录 token 可以直接
+// 当 Bearer 调 /v1/tts(不扣 API 积分、也不扣订阅套餐 credits),/v1/tts/stream/with-timestamp
+// 同样可用。值是对应的网页 /task backend,用于免费直连失效时回退到网页合成(回退会扣套餐 credits)。
+// 注意:网页 token 能调 /v1/tts 是未文档化行为(官方 /apikey/self 会 401 拒绝网页 token),
+// 所以这里任何非 200 都兜底回退网页通道,并用响应头 X-Fish-Channel 标明实际走的通道。
+var freeAPIModels = map[string]string{
+	"s3-pro-free":   "s3-pro",
+	"s2.1-pro-free": "s2.1-pro",
+}
+
+// cleanAPIModel 去掉官方写法里的 fish-audio/ / fish- 前缀与首尾空白。
+func cleanAPIModel(model string) string {
+	m := strings.TrimSpace(model)
+	m = strings.TrimPrefix(m, "fish-audio/")
+	m = strings.TrimPrefix(m, "fish-")
+	return m
+}
+
+// apiTTSBody 把 /api/tts 请求折成官方 /v1/tts 的 JSON body(API key 通道与免费通道共用)。
+func apiTTSBody(in *apiTTSRequest) ([]byte, error) {
 	up := map[string]any{
 		"text": in.Text, "prosody": in.Prosody, "temperature": in.Temperature, "top_p": in.TopP,
 		"normalize": in.Normalize, "format": in.Format, "mp3_bitrate": in.Mp3Bitrate,
@@ -578,17 +630,66 @@ func handleAPIKeyTTS(w http.ResponseWriter, r *http.Request) {
 		up["sample_rate"] = in.SampleRate
 	}
 	maps.Copy(up, in.Extra)
-	payload, _ := json.Marshal(up)
-	headers["Content-Type"] = "application/json"
-	headers["model"] = in.Model
-	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
-	defer cancel()
-	resp, err := upRequest(ctx, nil, "POST", "/v1/tts", headers, payload)
+	return json.Marshal(up)
+}
+
+// serveAPIFreeTTS 用账号网页 token 直调官方 /v1/tts 的免费档;成功不扣任何积分,
+// 失败(网页 token 不再被 /v1/tts 接受、免费档下架、上游异常等)回退到网页 /task 的
+// 对应同名 backend(正常扣套餐 credits),响应头 X-Fish-Channel 标明实际通道。
+func serveAPIFreeTTS(w http.ResponseWriter, r *http.Request, in *apiTTSRequest, fallbackBackend string) {
+	cred, err := resolveWebCredForFree(r, ttsCoolKey(fallbackBackend))
 	if err != nil {
-		fail(w, 502, "上游请求失败: "+err.Error())
+		failCredErr(w, err)
 		return
 	}
-	streamBack(w, resp, mimeOf(in.Format))
+	payload, err := apiTTSBody(in)
+	if err != nil {
+		fail(w, 502, "构造上游请求失败: "+err.Error())
+		return
+	}
+	h := webHeaders(cred)
+	h["Content-Type"] = "application/json"
+	h["model"] = in.Model
+	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
+	defer cancel()
+	resp, err := upRequest(ctx, cred, "POST", "/v1/tts", h, payload)
+	if err != nil {
+		failUpErr(w, err)
+		return
+	}
+	if resp.StatusCode == http.StatusOK {
+		if trace := resp.Header.Get("x-fish-trace-id"); trace != "" {
+			w.Header().Set("X-Fish-Trace-Id", trace)
+		}
+		w.Header().Set("X-Fish-Channel", "api-free")
+		streamBack(w, resp, mimeOf(in.Format))
+		return
+	}
+	eb, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	logf("官方免费档 %s 直连失败(HTTP %d): %s;回退网页 %s", in.Model, resp.StatusCode, strings.TrimSpace(string(eb)), fallbackBackend)
+	w.Header().Set("X-Fish-Channel", "web-task-fallback")
+	webIn := webDefaults()
+	webIn.Text = in.Text
+	webIn.Backend = fallbackBackend
+	if in.Format != "" {
+		webIn.Format = in.Format
+	}
+	if in.VoiceID != "" {
+		webIn.VoiceID = in.VoiceID
+	}
+	for k, v := range in.Prosody {
+		if k == "speed" || k == "volume" || k == "pitch" {
+			webIn.Prosody[k] = v
+		}
+	}
+	if in.Latency != "" {
+		webIn.Latency = in.Latency
+	}
+	n := in.Normalize
+	webIn.Normalize = &n
+	webIn.cred = cred
+	serveWebTTS(w, r, &webIn)
 }
 
 // ---------------------------------------------------------------- 模式 2:网页会话(/task,扣订阅套餐 credits)
@@ -812,7 +913,7 @@ var backendAlias = map[string]string{"tts-1": "drama-3", "tts-1-hd": "drama-3", 
 // handleOpenAIModels 语音模型 + 账号能用的文生图模型(fish- 前缀,见 imageModels),new-api「获取模型」一键填。
 func handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	var data []map[string]any
-	for _, id := range append([]string{"drama-3", "s2.1-pro", "s2-pro", "s1", "tts-1", "tts-1-hd"}, imageModels(r)...) {
+	for _, id := range append([]string{"s3-pro", "drama-3", "s2.1-pro", "s2-pro", "s1", "tts-1", "tts-1-hd"}, imageModels(r)...) {
 		data = append(data, map[string]any{"id": id, "object": "model", "owned_by": "fish-audio"})
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
