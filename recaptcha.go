@@ -237,7 +237,9 @@ func (s *harvestSession) harvestNewPage(b *rod.Browser) (*rod.Page, string, erro
 	defer cancel()
 
 	// 先建空白页 → 指纹/时区/语言/出口都就位 → 再导航,页面加载时读到的必须已是目标身份。
-	page, err := b.Context(ctx).Page(proto.TargetCreateTarget{})
+	// 建页必须用 background 绑定的 browser:page.browser 会一直持有它,挂上 150s 超时 ctx 的话
+	// 一旦 defer cancel() 或超时,之后 page.Info() 永远返回 context canceled,复用必失败。
+	page, err := b.Context(context.Background()).Page(proto.TargetCreateTarget{})
 	if err != nil {
 		return nil, "", fmt.Errorf("创建收割页面失败: %w", err)
 	}
