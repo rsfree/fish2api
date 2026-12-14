@@ -165,14 +165,26 @@ func (s *harvestSession) resetLocked() {
 // harvest 在常驻页面里执行 reCAPTCHA;页面不可用就重建。调用方持 s.mu。
 func (s *harvestSession) harvest(headed bool) (string, error) {
 	if s.page != nil {
-		if info, e := s.page.Info(); e == nil && info != nil {
+		// 常驻页面不能挂在建页时那个 150s 硬超时 ctx 上(过期后所有复用都会失败),每次复用重新绑定到新 context。
+		page := s.page.Context(context.Background())
+		if info, e := page.Info(); e == nil && info != nil {
 			t0 := time.Now()
-			tok, err := execRecaptcha(s.page)
+			tok, err := execRecaptcha(page)
 			if err == nil {
 				logf("reCAPTCHA token 收割成功(%.1fs,长度 %d,身份 %s)", time.Since(t0).Seconds(), len(tok), s.key)
 				return tok, nil
 			}
 			logf("复用收割页面失败(%.1fs,身份 %s): %v", time.Since(t0).Seconds(), s.key, err)
+			// 复用页面的 grecaptcha 状态可能已失效(ready 报 Invalid listener argument):
+			// 先在同一浏览器里重载收割页重试,能救回就不用重建浏览器(重建要冷启动并产生内存峰值与孤儿进程)。
+			if rerr := reloadHarvestPage(page); rerr != nil {
+				logf("重载收割页失败(%.1fs,身份 %s): %v", time.Since(t0).Seconds(), s.key, rerr)
+			} else if tok, err = execRecaptcha(page); err == nil {
+				logf("重载收割页后收割成功(%.1fs,长度 %d,身份 %s)", time.Since(t0).Seconds(), len(tok), s.key)
+				return tok, nil
+			} else {
+				logf("重载收割页后仍失败(%.1fs,身份 %s): %v", time.Since(t0).Seconds(), s.key, err)
+			}
 		}
 	}
 	s.resetLocked()
@@ -240,8 +252,20 @@ func (s *harvestSession) harvest(headed bool) (string, error) {
 			_ = os.RemoveAll(dir)
 		}
 	}
-	s.page, s.kill = page, kill
+	// 常驻页面不绑定会过期的建页 ctx:之后每次复用都靠 page.Timeout 各自限时。
+	s.page, s.kill = page.Context(context.Background()), kill
 	return tok, nil
+}
+
+// reloadHarvestPage 重新加载收割页,把页面里失效的 grecaptcha 状态刷回干净状态。
+func reloadHarvestPage(page *rod.Page) error {
+	if err := page.Timeout(20 * time.Second).Navigate("https://fish.audio/robots.txt"); err != nil {
+		return err
+	}
+	if _, err := page.Timeout(20 * time.Second).Element("body"); err != nil {
+		return err
+	}
+	return nil
 }
 
 // harvestProfileDir 每个身份一个收割配置目录。default 沿用旧的 _recaptcha，

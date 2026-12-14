@@ -1410,6 +1410,7 @@ func main() {
 	keyRoutes(mux)
 	adminRoutes(mux)
 
+	startZombieReaper()    // 容器内若本进程是 PID1,定期收割孤儿进程留下的僵尸(见 reap_linux.go)
 	go store.RefreshLoop() // 始终后台验证 token 有效性、踢掉死 token;有浏览器的机器还会自动重登(见 RefreshLoop)
 	egresses.ProbeLoop()   // 定期探测每个出口的真实 IP，漂移/不可达就摘掉对应账号
 	Warmup()               // 预热收割浏览器并取一个 token,让首个合成请求免付冷启动(见 recaptcha.go)

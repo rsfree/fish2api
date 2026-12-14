@@ -5,6 +5,7 @@ services:
     image: fish2api:latest
     container_name: fish2api
     restart: unless-stopped
+    init: true                # tini 作 PID1 收割 Chrome 孤儿进程,防止僵尸堆积
     shm_size: "256mb"         # chromium 无头渲染用的共享内存,默认 64MB 偏小
     ports:
       - "127.0.0.1:8765:8765"   # 只监听本机,交给反代做 HTTPS
