@@ -450,12 +450,28 @@ func resetRecaptcha() {
 // (浏览器启动 + 页面加载 + reCAPTCHA payload 加载,冷启动要 50 秒以上)。
 // RECAPTCHA_KEEPWARM=1 时还会按缓存周期持续换新 token,首请求永远零等待;
 // 代价是每 TTL-10s 打一次 reCAPTCHA 接口,持续跑可能引来风控关注,默认关闭(面板里能随时开关,每轮现读)。
+// defaultBucketNeeded 默认桶只服务没有身份的可用账号(未绑定出口/未生成身份)。
+// 全部账号都绑定了出口和身份时,预热默认桶只会白占一个常驻 Chrome(约 230MB)和一个池槽位;
+// 真出现未绑定身份的账号时,它的首个请求会按需冷启动默认桶。
+func defaultBucketNeeded() bool {
+	for _, a := range store.Usable() {
+		if a.Identity == nil && !a.Quarantine {
+			return true
+		}
+	}
+	return false
+}
+
 func Warmup() {
 	if !hasBrowser && !downloadBrowser() {
 		return
 	}
 	go func() {
 		time.Sleep(2 * time.Second) // 等主服务先起稳
+		if !defaultBucketNeeded() {
+			logf("[recaptcha] 所有可用账号都已绑定身份,跳过默认桶预热(未绑定账号首个请求再按需冷启动)")
+			return
+		}
 		if _, err := recaptchaToken(false); err != nil {
 			logf("[recaptcha] 启动预热失败(不影响运行,首个请求会自动重试): %v", err)
 			return
@@ -465,7 +481,7 @@ func Warmup() {
 	go func() {
 		for {
 			time.Sleep(max(recaptchaTTL()-10*time.Second, 10*time.Second))
-			if os.Getenv("RECAPTCHA_KEEPWARM") != "1" {
+			if os.Getenv("RECAPTCHA_KEEPWARM") != "1" || !defaultBucketNeeded() {
 				continue
 			}
 			if _, err := recaptchaToken(true); err != nil {
