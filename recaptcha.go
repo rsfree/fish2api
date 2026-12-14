@@ -50,6 +50,7 @@ type harvestSession struct {
 	key      string
 	ident    *Identity
 	eg       *Egress
+	browser  *rod.Browser // 常驻收割浏览器；页面坏了只换页，浏览器本身不可用才重建
 	page     *rod.Page
 	kill     func()
 	token    string
@@ -158,11 +159,13 @@ func (s *harvestSession) resetLocked() {
 		s.kill()
 		s.kill = nil
 	}
+	s.browser = nil
 	s.page = nil
 	s.token = ""
 }
 
-// harvest 在常驻页面里执行 reCAPTCHA;页面不可用就重建。调用方持 s.mu。
+// harvest 在常驻页面里执行 reCAPTCHA;页面救不回来先在同一个浏览器里新开页收割,
+// 浏览器本身不可用才整个重建。调用方持 s.mu。
 func (s *harvestSession) harvest(headed bool) (string, error) {
 	if s.page != nil {
 		// 常驻页面不能挂在建页时那个 150s 硬超时 ctx 上(过期后所有复用都会失败),每次复用重新绑定到新 context。
@@ -185,7 +188,20 @@ func (s *harvestSession) harvest(headed bool) (string, error) {
 			} else {
 				logf("重载收割页后仍失败(%.1fs,身份 %s): %v", time.Since(t0).Seconds(), s.key, err)
 			}
+		} else {
+			logf("收割页面已不可用(身份 %s): %v", s.key, e)
 		}
+	}
+	// 页面救不回来:先复用浏览器,在它里面开一个新页重新收割(Chrome 冷启动才是大开销)。
+	if s.browser != nil {
+		t0 := time.Now()
+		page, tok, err := s.harvestNewPage(s.browser)
+		if err == nil {
+			s.replacePageLocked(page)
+			logf("同浏览器重建收割页后成功(%.1fs,长度 %d,身份 %s)", time.Since(t0).Seconds(), len(tok), s.key)
+			return tok, nil
+		}
+		logf("复用浏览器失败,将重建(%.1fs,身份 %s): %v", time.Since(t0).Seconds(), s.key, err)
 	}
 	s.resetLocked()
 	if !hasBrowser && !downloadBrowser() {
@@ -198,15 +214,32 @@ func (s *harvestSession) harvest(headed bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	page, tok, err := s.harvestNewPage(b)
+	if err != nil {
+		cleanup()
+		removeTempHarvestDir(dir)
+		return "", err
+	}
+	s.browser = b
+	s.page = page
+	s.kill = func() {
+		cleanup()
+		removeTempHarvestDir(dir)
+	}
+	return tok, nil
+}
+
+// harvestNewPage 在指定浏览器里开一个新页并完成一次收割。
+// 返回的页面绑定到不会过期的 context,供后续复用;调用方负责关闭旧页或整个浏览器。
+func (s *harvestSession) harvestNewPage(b *rod.Browser) (*rod.Page, string, error) {
 	// 整条收割链路 150 秒硬超时:CDP 调用在浏览器抽风时可能永远不返回,必须兜住
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
 
 	// 先建空白页 → 指纹/时区/语言/出口都就位 → 再导航,页面加载时读到的必须已是目标身份。
 	page, err := b.Context(ctx).Page(proto.TargetCreateTarget{})
 	if err != nil {
-		cancel()
-		cleanup()
-		return "", fmt.Errorf("创建收割页面失败: %w", err)
+		return nil, "", fmt.Errorf("创建收割页面失败: %w", err)
 	}
 	page = page.Context(ctx)
 	if s.ident != nil {
@@ -241,20 +274,26 @@ func (s *harvestSession) harvest(headed bool) (string, error) {
 		break
 	}
 	if tok == "" {
-		cancel()
-		cleanup()
-		return "", lastErr
-	}
-	kill := func() {
-		cancel()
-		cleanup()
-		if dir != recaptchaDir && !strings.Contains(dir, string(filepath.Separator)+"_harvest"+string(filepath.Separator)) {
-			_ = os.RemoveAll(dir)
-		}
+		return nil, "", lastErr
 	}
 	// 常驻页面不绑定会过期的建页 ctx:之后每次复用都靠 page.Timeout 各自限时。
-	s.page, s.kill = page.Context(context.Background()), kill
-	return tok, nil
+	return page.Context(context.Background()), tok, nil
+}
+
+// replacePageLocked 用新收割页替换旧页,并关掉旧页释放渲染进程内存。
+func (s *harvestSession) replacePageLocked(page *rod.Page) {
+	if old := s.page; old != nil && old.TargetID != page.TargetID {
+		_ = old.Context(context.Background()).Timeout(5 * time.Second).Close()
+	}
+	s.page = page
+}
+
+// removeTempHarvestDir 删除一次性临时配置目录;持久化目录(含 default)保留给下次复用。
+func removeTempHarvestDir(dir string) {
+	if dir == "" || dir == recaptchaDir || strings.Contains(dir, string(filepath.Separator)+"_harvest"+string(filepath.Separator)) {
+		return
+	}
+	_ = os.RemoveAll(dir)
 }
 
 // reloadHarvestPage 重新加载收割页,把页面里失效的 grecaptcha 状态刷回干净状态。
