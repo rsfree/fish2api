@@ -229,7 +229,11 @@ func recOf(r *http.Request) *reqRecord {
 }
 
 // defaultModel 各入口不传模型时的默认值;media 的默认值来自 openAIImageRequest.nativeBody(空 model → nano-banana)。
-var defaultModel = map[string]string{"web": "drama-3", "openai": "drama-3", "api": "s2.1-pro", "media": "nano-banana"}
+var defaultModel = map[string]string{
+	"web": "drama-3", "openai": "drama-3", "api": "s2.1-pro", "media": "nano-banana",
+	"stt": "stt", "separation": "audio-separation", "vc": "voice-changer",
+	"sfx": "sound-effect-generation", "music": "music-generation", "voice-design": "voice-design",
+}
 
 // logged 包住合成接口,把每次调用记进请求记录:谁调的、参数、结果、耗时。
 // 请求体先整段读出来(上限 MAX_REQUEST_BODY_MB):超限直接 413,并把「读断了」和
@@ -292,6 +296,20 @@ func logged(ep string, h http.HandlerFunc) http.HandlerFunc {
 // 所以类型必须在中间件里按 body 判:排查"图生图集体 enqueue_failed"和
 // "文生图被限流"是两类完全不同的问题,日志里混在一起就得逐条翻 body。
 func requestKind(ep, model, mode, variant string, hasImage bool, audioURL string) string {
+	switch ep {
+	case "stt":
+		return "语音转文字"
+	case "separation":
+		return "音轨拆分"
+	case "vc":
+		return "变声"
+	case "sfx":
+		return "音效"
+	case "music":
+		return "音乐生成"
+	case "voice-design":
+		return "声音设计"
+	}
 	if ep != "media" {
 		if audioURL != "" {
 			return "克隆合成"

@@ -184,6 +184,18 @@ func coolLabel(key string) string {
 		return "账号"
 	case cloneCoolKey:
 		return "克隆声音"
+	case coolSTT:
+		return "语音转文字"
+	case coolSep:
+		return "音轨拆分"
+	case coolVC:
+		return "变声"
+	case coolSFX:
+		return "音效"
+	case coolMusic:
+		return "音乐生成"
+	case coolVD:
+		return "声音设计"
 	}
 	capability, model, ok := strings.Cut(key, ":")
 	if !ok {

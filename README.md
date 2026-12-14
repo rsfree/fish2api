@@ -13,7 +13,8 @@ fish2api 是一个用 Docker 部署的 Fish Audio 网关。它把 [fish.audio](h
 - 异步生图：`POST /async/v1/images/generations`（同 body，回 202 + 任务号）、`GET /async/v1/images/generations/{group_id}`（轮询），形状是原生任务的透传，不做二次包装
 - Fish 官方接口同款：`/compat/v1/audio/speech`、`/model`，原来直连 `api.fish.audio` 的插件换个地址和 key 就能用；允许浏览器跨域调用
 - 图像/视频：`POST /api/web/media`，封装网页「图像与视频」工具；视频要 plus 套餐
-- 官方 API 模式：`POST /api/tts`，用 Fish 官方 API key，扣 API 积分
+- 网页工具：`/api/web/stt`（语音转文字）、`/api/web/audio-separation`（音轨拆分）、`/api/web/voice-changer`（变声器）、`/api/web/sound-effects`（音效）、`/api/web/music`（音乐生成）、`/api/web/voice-design`（声音设计
+- 官方 API 模式：`POST /api/tts`，用 Fish 官方 API key，扣 API 积分；没 key 时 `model: s3-pro-free` / `s2.1-pro-free` 自动走账号网页 token 直调官方免费档
 - 多账号：可用账号间轮询；**被上游限流时按模型冷却**（生图被限流不影响这个号做 TTS，也不影响别的生图模型）；额度用完的账号自动跳过、余额恢复后放回；会员号按上游 `entitlements` 不限生图张数；面板每行可「解冻」，清冷却/计数/风控限额/额度标记；每 10 分钟向上游验证 token，失效的提前踢掉；邮箱密码 / GitHub / Google 登录的账号都能自动续期（密码登录在无头 Chrome 里完成）
 - 远程登录：面板里点「远程登录」，登录页实时投到浏览器画布上，人在画面里直接输账号密码 / 过验证码，成功后自动抓 token 保存（密码自动登录被风控拦时的兜底）
 - 结果缓存：同文字 + 同声音 + 同参数直接回放，不扣额度、秒回
@@ -296,15 +297,25 @@ OpenAI 的 `instructions` 字段 Fish 没有对应功能，会被忽略；要控
 - `/api/tts`（API key 模式）收到 `audio_url` 回 400；该模式要用官方 `references`（需 API 积分）。
 - 经 new-api 转发时字段要放 `metadata`：`{"metadata":{"audio_url":"...","consent":true}}`。
 
-### 语音转写（网页任务已打通，端点未实现）
+### 语音转文字（`/api/web/stt`）
 
-`POST /v1/audio/transcriptions` 还没写，但上游链路已经抓通：**Fish 网页端有一个正式的 `stt` 任务，扣订阅套餐 credits，不需要 API 积分**。它既不是官网 demo 的 `/task/instant`，也不是官方 API 的 `/v1/asr`。
+openai 风格的 `/v1/audio/transcriptions` 还没写，但网页 `stt` 任务已封装成 `POST /api/web/stt`（走订阅套餐 credits，不需要 API 积分）：
 
-2026-12-01 实测链路（fish1，3.75s 音频）：
+```json
+{"audio": "https://example.com/a.mp3", "wait": 30}
+```
 
-1. `POST https://api.fish.audio/task/upload-url`，`purpose: "stt_input"`，带 `file_name` / `file_size` / `content_type` → 预签名 `upload_url`（`PUT`）。
-2. `PUT upload_url` 上传原始音视频字节。
-3. `POST https://api.fish.audio/task`：
+- `audio`：`http(s)` URL、`data:audio/mpeg;base64,…` 或裸 base64；单文件上限受 `MAX_REQUEST_BODY_MB`（默认 64MiB）约束（base64 体积 = 原文件 ×4/3）。
+- 可选：`file_name`、`content_type`、`duration_sec`、`tag_audio_events`（默认 false）、`num_speakers`（1..16 或 null）、`enable_voice_separation`、`wait`（秒；0 立即回 `{task_id,status,poll}`，>0 等到终态回 `{task_id,status,task}`）。
+- 任务结果：`GET /api/web/stt/{task_id}?wait=30` 返回上游任务 JSON，并在 finished 时多挂 `stt_result`（speakers / segments / words）。任务自动问回下单账号，也可用 `X-Account` / `?account=` 指定。
+- 计费（2026-12-15 实测）：4.36s 音频按 1 分钟计 **218 credits**（2026-12-01 时是 187，上游已上调）。
+
+**Fish 网页端有一个正式的 `stt` 任务，扣订阅套餐 credits，不需要 API 积分**。它既不是官网 demo 的 `/task/instant`，也不是官方 API 的 `/v1/asr`。
+
+2026-12-01 实测链路（fish1，3.75s 音频）；2026-12-15 复核改用网页现在走的分片上传：
+
+1. `POST https://api.fish.audio/task/multipart-upload`，`purpose: "stt_input"` → `{object_key, upload_id, part_size, parts:[{part_number, upload_url}]}`；`PUT` 每片字节 → `POST /task/multipart-upload/complete {object_key, upload_id}`。
+2. `POST https://api.fish.audio/task`：
 
 ```json
 {
@@ -325,13 +336,44 @@ OpenAI 的 `instructions` 字段 Fish 没有对应功能，会被忽略；要控
    - `GET /task/{id}/stt-result` → `{source_window:{duration_sec}, result:{speakers, segments:[{id,start,end,speaker,text,words:[{word,start,end,...}]}]}}`
    - `POST /task/{id}/stt-export` `{format:"json"|"srt"|"vtt", include_tags, include_speaker, punctuation, split_mode, max_tokens, word_level_timestamps}` → `{url}`；json/srt/vtt 由上游直接渲染，下载即用。
 
-实测：3.75s → `estimated_credit_count: 187`、`billable_minutes: 1`、实际扣 187，即 **187 credits/分钟，不足 1 分钟按 1 分钟**。网页端限制（前端代码）：单文件 ≤1 GiB、≤600 分钟，支持音频/视频。`num_speakers` 取 1–16 或 null；`tag_audio_events` 默认 true；`enable_voice_separation` 控制人声分离。
+实测：3.75s → `estimated_credit_count: 187`、`billable_minutes: 1`、实际扣 187；**2026-12-15 复核 4.36s → 218 credits（218 credits/分钟，不足 1 分钟按 1 分钟，上游已调价）**。网页端限制（前端代码）：单文件 ≤1 GiB、≤600 分钟，支持音频/视频。`num_speakers` 取 1–16 或 null；`tag_audio_events` 默认 true；`enable_voice_separation` 控制人声分离。
 
 **成本对比**：按 Plus 年付（$132/年，250k credits/月）折算，187 credits ≈ $0.0082/分钟（$0.49/小时）；Plus 月付约 $0.67/小时，Pro 年付约 $0.42/小时。官方 `/v1/asr` 是 **$0.36/小时**，所以网页 `stt` 按现金成本比 API **贵 1.2–1.9 倍**；短音频还有 1 分钟起步价，3.75s 的网页成本约是 API 的 22–30 倍。它只适合「订阅额度已经付了、不想再充 API 积分」的场景；正式/走量 ASR 仍应走官方 API。
 
 作为对照，官方 API 的 `/v1/asr` 走的是另一个钱包（API 积分，$0.36/小时），当前 13 个号 API 余额为 0，直接 402；网页 `stt` 任务不受这个限制。
 
 官网 `/speech-to-text/` 页面上的 demo 仍走 `/task/instant`（SSE，会顺带跑 TTS 和对齐；前端限录音 60s、上传 120s），只适合演示，不要拿它冒充正式转写。
+
+### 其他网页工具（真测链路封装）
+
+以下端点都走订阅套餐 credits、不需要 API key；音频输入统一用 JSON 字段 `audio`（URL / data URI / 裸 base64）。创建任务 `wait=0` 立即回 `{task_id,status,poll}`，`wait=N` 同步等到终态回 `{task_id,status,task}`；`GET .../{task_id}` 自动问回下单账号（`?wait=秒` 长轮询，默认 5 秒，上限 5 分钟）。
+
+| 工具 | 端点 | 关键字段 | 计费（2026-12-15 实测） |
+| --- | --- | --- | --- |
+| 音轨拆分 | `POST /api/web/audio-separation` · `GET /api/web/audio-separation/{task_id}` | `audio`（必填）、`type`（默认 `Vocals`；可选 `Drums`/`Bass`/`Piano`/`Guitar`/`Wind`/`Strings`/`Percussion`/`Keys`/`SAM Audio`）、`sam_audio_prompt`、`wait` | 218 credits/分钟（4.36s 扣 218，约 36s 完成）；结果多挂 `audio_separation_result`（target / residual） |
+| 变声器 | `POST /api/web/voice-changer` · `GET /api/web/voice-changer/{task_id}` | `audio`（必填）、`voice_id`（参考音色 ID）或 `ref_audio`（参考音频载体，二选一）、`noise_scale`（0..1，默认 0.5）、`wait` | 218 credits/分钟（4.36s 扣 218，约 4s 完成）；结果多挂 `voice_changer_result`（output_audio_url 等） |
+| 音效 | `POST /api/web/sound-effects/price` · `POST /api/web/sound-effects` · `GET /api/web/sound-effects/{task_id}` | `prompt`（必填）、`duration` 1..60 秒（默认 10）、`steps` 25..50（默认 25）、`guidance` 1..20（默认 5）、`wait` | **5000 credits/次（固定）**，约 20s；异步回 `credits_estimated`/`billing_method`，完成后任务的 `result` 是 wav 地址 |
+| 音乐生成 | `POST /api/web/music` · `GET /api/web/music/{music_id}` | `prompt`（必填）、`lyrics`、`duration` 30..600 秒（默认 30）、`bpm` 0..300、`key_scale`、`time_signature`、`inference_steps` 1..200、`guidance_scale` 0..15、`add_to_bank`、`wait` | **5000 credits/次**（30s 实测扣 5000，约 10s）；上游只回 200，网关从历史里找出新任务号，`file_url` 在任务项里 |
+| Voice Design | `GET /api/web/voice-design/config` · `POST /api/web/voice-design` · `GET /api/web/voice-design/batches` · `POST /api/web/voice-design/voices` | 设计：`prompt`（必填）、`preview_text`、`language`（默认 en）；保存音色：`sample_id`、`name` 等（原样透传上游） | 当前 `free_promo: true`：实测 free 号 **0 credits** 返回 2 个 samples；保存音色走 `/voice-design/voices` |
+
+示例：
+
+```bash
+# 语音转文字（同步等结果）
+curl -X POST http://127.0.0.1:39423/api/web/stt \
+  -H "Authorization: Bearer sk-fish-…" -H "Content-Type: application/json" \
+  -d '{"audio":"https://example.com/a.mp3","wait":60}'
+
+# 音效：先看价，再下单
+curl -X POST http://127.0.0.1:39423/api/web/sound-effects/price \
+  -H "Authorization: Bearer sk-fish-…" -H "Content-Type: application/json" \
+  -d '{"prompt":"a soft wooden click sound"}'
+curl -X POST http://127.0.0.1:39423/api/web/music \
+  -H "Authorization: Bearer sk-fish-…" -H "Content-Type: application/json" \
+  -d '{"prompt":"a calm soft piano melody","duration":30,"wait":120}'
+```
+
+注意：这些工具与 TTS 共用套餐 credits；音效/音乐单次 5000 credits，免费号 8000/月只够一次。免费号当前另被上游 `RISK_DAILY_LIMIT (complete_payment)` 拦在生图（见上文图像/视频）。
 
 ### Fish 官方兼容接口（插件用）
 
